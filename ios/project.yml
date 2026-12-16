@@ -1,0 +1,20 @@
+name: TroNhaTenant
+options:
+  bundleIdPrefix: vn.tronha
+  deploymentTarget:
+    iOS: "17.0"
+targets:
+  TroNhaTenant:
+    type: application
+    platform: iOS
+    sources:
+      - path: TronhaTenant
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: vn.tronha.tenant.ios
+        PRODUCT_NAME: "Trọ Nhà Khách Thuê"
+        SWIFT_VERSION: "5.9"
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: TronhaTenant/Info.plist
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CODE_SIGN_STYLE: Automatic

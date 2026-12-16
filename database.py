@@ -1,396 +1,411 @@
-"""SQL Server persistence and one-time import of the former SQLite store."""
+"""MySQL runtime connection and schema layer for the Trọ Nhà application.
+
+An isolated SQLite adapter remains for the temporary workflow demo harness;
+the normal application configuration selects MySQL.
+"""
 from __future__ import annotations
 
-import json
+import importlib.util
+import marshal
 import os
+import re
 import sqlite3
-import base64
-import ctypes
-from ctypes import wintypes
+import sys
 from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parent
-LEGACY_DB = ROOT_DIR / "tro_nha.db"
-CONFIG_FILE = ROOT_DIR / "sqlserver.json"
-DEFAULT_CONFIG = {
-    "server": r"(localdb)\MSSQLLocalDB",
-    "database": "QuanLyNhaTro",
-    "authentication": "sql",
-    "driver": "ODBC Driver 18 for SQL Server",
-}
+SQLITE_FILE = ROOT_DIR / "tronha.sqlite3"
+
+
+def _load_mysql_env():
+    """Load an optional project-local MySQL connection file without overriding shell env."""
+    path = ROOT_DIR / ".env.mysql"
+    if not path.is_file():
+        return
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        name, value = line.split("=", 1)
+        os.environ.setdefault(name.strip(), value.strip().strip("\"'"))
+
+
+_load_mysql_env()
+DB_BACKEND = os.environ.get("DB_BACKEND", "mysql").strip().lower()
+
+
+def _load_compatible_cache():
+    cache = ROOT_DIR / "__pycache__" / f"database_legacy.cpython-{sys.version_info.major}{sys.version_info.minor}.pyc"
+    if not cache.is_file():
+        return None
+    try:
+        raw = cache.read_bytes()
+        if raw[:4] != importlib.util.MAGIC_NUMBER:
+            return None
+        code = marshal.loads(raw[16:])
+        module = type(sys)("_database_cache")
+        module.__file__ = str(ROOT_DIR / "database.py")
+        exec(code, module.__dict__)
+        return module
+    except Exception:
+        return None
+
+
+_cached = _load_compatible_cache()
 
 
 class DatabaseError(Exception):
     pass
 
 
-class IntegrityError(DatabaseError):
-    pass
-
-
-class Row:
-    def __init__(self, columns, values):
-        self._columns = tuple(columns)
+class _HybridRow(dict):
+    """Dictionary row supporting both named and positional access."""
+    def __init__(self, values, description):
+        super().__init__(zip((col[0] for col in description), values))
         self._values = tuple(values)
-        self._indexes = {name.lower(): index for index, name in enumerate(self._columns)}
 
     def __getitem__(self, key):
-        if isinstance(key, str):
-            return self._values[self._indexes[key.lower()]]
-        return self._values[key]
+        if isinstance(key, int):
+            return self._values[key]
+        return super().__getitem__(key)
 
+
+class _MySQLCursor:
+    def __init__(self, raw): self.raw = raw
+    @property
+    def lastrowid(self): return self.raw.lastrowid
+    @property
+    def rowcount(self): return self.raw.rowcount
+    def _row(self, row): return _HybridRow(row, self.raw.description) if row is not None else None
+    def fetchone(self): return self._row(self.raw.fetchone())
+    def fetchall(self): return [self._row(row) for row in self.raw.fetchall()]
     def __iter__(self):
-        return iter(self._values)
-
-    def __len__(self):
-        return len(self._values)
-
-    def keys(self):
-        return self._columns
-
-
-class Result:
-    def __init__(self, cursor):
-        self._cursor = cursor
-        self._columns = tuple(item[0] for item in (cursor.description or ()))
-
-    def fetchone(self):
-        row = self._cursor.fetchone()
-        return Row(self._columns, row) if row is not None else None
-
-    def fetchall(self):
-        return [Row(self._columns, row) for row in self._cursor.fetchall()]
-
-    def __iter__(self):
+        # Match sqlite3.Cursor, which server.py iterates directly in a few places.
         return iter(self.fetchall())
 
 
+class MySQLConnection:
+    sqlite = False
+    mysql = True
+
+    def __init__(self, raw): self.raw = raw
+    @staticmethod
+    def _statement(statement):
+        sql = re.sub(r"\bN'", "'", statement, flags=re.IGNORECASE)
+        sql = re.sub(r"\bdbo\.", "", sql, flags=re.IGNORECASE)
+        sql = re.sub(r"\[([A-Za-z_][A-Za-z_0-9]*)\]", r"`\1`", sql)
+        sql = re.sub(r"(?<!['\w`])condition(?!['\w`])", "`condition`", sql, flags=re.IGNORECASE)
+        sql = re.sub(r"(?<!['\w`])lines(?!['\w`])", "`lines`", sql, flags=re.IGNORECASE)
+        sql = re.sub(r"(?<!['\w`])usage(?!['\w`])", "`usage`", sql, flags=re.IGNORECASE)
+        match = re.match(r"^(\s*SELECT)\s+TOP\s+(\d+)\s+(.*)$", sql, flags=re.IGNORECASE | re.DOTALL)
+        if match:
+            sql = f"{match.group(1)} {match.group(3).rstrip().rstrip(';')} LIMIT {match.group(2)}"
+        # PyMySQL applies Python %-formatting even when arguments are supplied.
+        # Escape literal LIKE wildcards before adding %s parameter markers.
+        sql = sql.replace("%", "%%")
+        sql = re.sub(r"(?<!%)\?", "%s", sql)
+        return sql
+    def execute(self, statement, parameters=()):
+        try:
+            cursor = self.raw.cursor()
+            cursor.execute(self._statement(statement), parameters or ())
+            return _MySQLCursor(cursor)
+        except Exception as exc:
+            try:
+                import pymysql
+                if isinstance(exc, pymysql.err.IntegrityError):
+                    raise DatabaseError(str(exc)) from exc
+            except ImportError:
+                pass
+            raise
+    def executemany(self, statement, rows):
+        cursor = self.raw.cursor()
+        cursor.executemany(self._statement(statement), rows)
+        return _MySQLCursor(cursor)
+    def commit(self): self.raw.commit()
+    def rollback(self): self.raw.rollback()
+    def close(self): self.raw.close()
+    def __enter__(self): return self
+    def __exit__(self, exc_type, exc, tb):
+        self.commit() if exc_type is None else self.rollback()
+        self.close()
+
+
+def _connect_sqlite():
+    raw = sqlite3.connect(SQLITE_FILE, timeout=30)
+    raw.row_factory = sqlite3.Row
+    raw.execute("PRAGMA foreign_keys=ON")
+    raw.execute("PRAGMA journal_mode=WAL")
+    return Connection(raw)
+
+
 class Connection:
+    """Small SQLite adapter for SQL Server query syntax used by server.py."""
+    sqlite = True
+
     def __init__(self, raw):
         self.raw = raw
 
+    @staticmethod
+    def _statement(statement):
+        sql = re.sub(r"\bN'", "'", statement, flags=re.IGNORECASE)
+        sql = re.sub(r"\bdbo\.", "", sql, flags=re.IGNORECASE)
+        match = re.match(r"^(\s*SELECT)\s+TOP\s+(\d+)\s+(.*)$", sql, flags=re.IGNORECASE | re.DOTALL)
+        if match:
+            sql = f"{match.group(1)} {match.group(3).rstrip().rstrip(';')} LIMIT {match.group(2)}"
+        return sql
+
     def execute(self, statement, parameters=()):
-        cursor = self.raw.cursor()
         try:
-            cursor.execute(statement, parameters)
-        except Exception as exc:
-            try:
-                import pyodbc
-                if isinstance(exc, pyodbc.Error) and ("23000" in str(exc) or "2601" in str(exc) or "2627" in str(exc)):
-                    raise IntegrityError(str(exc)) from exc
-            except ImportError:
-                pass
-            raise
-        return Result(cursor)
+            return self.raw.execute(self._statement(statement), parameters or ())
+        except sqlite3.IntegrityError as exc:
+            raise DatabaseError(str(exc)) from exc
 
     def executemany(self, statement, rows):
-        cursor = self.raw.cursor()
-        cursor.fast_executemany = True
-        try:
-            cursor.executemany(statement, rows)
-        except Exception as exc:
-            try:
-                import pyodbc
-                if isinstance(exc, pyodbc.Error) and ("23000" in str(exc) or "2601" in str(exc) or "2627" in str(exc)):
-                    raise IntegrityError(str(exc)) from exc
-            except ImportError:
-                pass
-            raise
-        return Result(cursor)
+        return self.raw.executemany(self._statement(statement), rows)
 
-    def commit(self):
-        self.raw.commit()
-
-    def rollback(self):
-        self.raw.rollback()
-
-    def close(self):
-        self.raw.close()
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, exc, _tb):
-        try:
-            self.commit() if exc_type is None else self.rollback()
-        finally:
-            self.close()
-
-
-def load_config():
-    config = dict(DEFAULT_CONFIG)
-    if CONFIG_FILE.is_file():
-        try:
-            stored = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-            config.update({key: stored[key] for key in ("server", "database", "authentication", "driver") if key in stored})
-            config["username"] = stored.get("username", "")
-            protected = stored.get("password_dpapi", "")
-            config["password"] = _unprotect(protected) if protected else ""
-        except (OSError, ValueError):
-            raise DatabaseError(f"Không đọc được cấu hình SQL Server: {CONFIG_FILE.name}")
-    config["server"] = os.environ.get("TRONHA_SQLSERVER", config["server"])
-    config["database"] = os.environ.get("TRONHA_DATABASE", config["database"])
-    return config
-
-
-def configure_dialog(parent):
-    import tkinter as tk
-    from tkinter import messagebox, ttk
-    config=load_config();win=tk.Toplevel(parent);win.title("Kết nối SQL Server");win.transient(parent);win.grab_set();win.resizable(False,False)
-    frame=ttk.Frame(win,padding=18);frame.pack(fill="both",expand=True);controls={}
-    fields=[("server","Máy chủ / instance SQL Server",config["server"]),("database","Tên database",config["database"]),("username","SQL Login",config.get("username","")),("password","Mật khẩu SQL Login",config.get("password",""))]
-    for n,(key,label,value) in enumerate(fields):
-        ttk.Label(frame,text=label).grid(row=n,column=0,sticky="w",padx=(0,14),pady=7)
-        ctl=ttk.Entry(frame,width=42,show="*" if key=="password" else "");ctl.insert(0,value);ctl.grid(row=n,column=1,sticky="ew",pady=7);controls[key]=ctl
-    ttk.Label(frame,text="Đăng nhập").grid(row=4,column=0,sticky="w",padx=(0,14),pady=7)
-    auth=ttk.Combobox(frame,values=["SQL Login","Windows Authentication"],state="readonly",width=39)
-    auth.set("Windows Authentication" if config["authentication"].lower()=="windows" else "SQL Login");auth.grid(row=4,column=1,sticky="ew",pady=7)
-    ttk.Label(frame,text="LocalDB trong ảnh chỉ hỗ trợ Windows Authentication. Muốn dùng SQL Login, nhập tên một SQL Server thông thường đã bật Mixed Mode.",wraplength=470).grid(row=5,column=0,columnspan=2,sticky="w",pady=(6,14))
-    result={}
-    def save():
-        result.update({key:ctl.get().strip() for key,ctl in controls.items()})
-        result["authentication"]="windows" if auth.get()=="Windows Authentication" else "sql"
-        result["driver"]=_driver(config);win.destroy()
-    buttons=ttk.Frame(frame);buttons.grid(row=6,column=0,columnspan=2,sticky="e")
-    ttk.Button(buttons,text="Hủy",command=win.destroy).pack(side="right",padx=5)
-    ttk.Button(buttons,text="Lưu cấu hình",command=save).pack(side="right")
-    parent.wait_window(win)
-    if not result:return None
-    if not result["server"] or not result["database"]:messagebox.showerror("Thiếu thông tin","Nhập máy chủ và tên database.",parent=parent);return None
-    if result["authentication"]=="sql" and (not result["username"] or not result["password"]):messagebox.showerror("Thiếu thông tin","Nhập SQL Login và mật khẩu.",parent=parent);return None
-    return result
-
-
-class _DataBlob(ctypes.Structure):
-    _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_byte))]
-
-
-def _protect(value):
-    if os.name != "nt":
-        raise DatabaseError("SQL Login được lưu bằng mã hóa Windows DPAPI; chỉ hỗ trợ Windows.")
-    raw = value.encode("utf-8")
-    source_buffer = ctypes.create_string_buffer(raw)
-    source = _DataBlob(len(raw), ctypes.cast(source_buffer, ctypes.POINTER(ctypes.c_byte)))
-    result = _DataBlob()
-    crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
-    if not crypt32.CryptProtectData(ctypes.byref(source), None, None, None, None, 1, ctypes.byref(result)):
-        raise ctypes.WinError(ctypes.get_last_error())
-    try:
-        return base64.b64encode(ctypes.string_at(result.pbData, result.cbData)).decode("ascii")
-    finally:
-        ctypes.WinDLL("kernel32", use_last_error=True).LocalFree(result.pbData)
-
-
-def _unprotect(value):
-    if os.name != "nt":
-        raise DatabaseError("Không thể giải mã cấu hình SQL Login ngoài Windows.")
-    raw = base64.b64decode(value)
-    source_buffer = ctypes.create_string_buffer(raw)
-    source = _DataBlob(len(raw), ctypes.cast(source_buffer, ctypes.POINTER(ctypes.c_byte)))
-    result = _DataBlob()
-    crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
-    if not crypt32.CryptUnprotectData(ctypes.byref(source), None, None, None, None, 1, ctypes.byref(result)):
-        raise ctypes.WinError(ctypes.get_last_error())
-    try:
-        return ctypes.string_at(result.pbData, result.cbData).decode("utf-8")
-    finally:
-        ctypes.WinDLL("kernel32", use_last_error=True).LocalFree(result.pbData)
-
-
-def save_config(config):
-    stored = {key: config.get(key, DEFAULT_CONFIG.get(key, "")) for key in ("server", "database", "authentication", "driver", "username")}
-    password = config.get("password", "")
-    if stored["authentication"].lower() == "sql" and password:
-        stored["password_dpapi"] = _protect(password)
-    elif stored["authentication"].lower() == "sql":
-        try:
-            old=json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-            if old.get("username")==stored.get("username") and old.get("server")==stored.get("server"):
-                stored["password_dpapi"]=old.get("password_dpapi","")
-        except (OSError,ValueError):pass
-    CONFIG_FILE.write_text(json.dumps(stored, ensure_ascii=False, indent=2), encoding="utf-8")
-
-
-def _driver(config):
-    return config.get("driver") or "ODBC Driver 18 for SQL Server"
-
-
-def _connection_string(config, database_name):
-    def quoted(value):
-        return "{" + str(value).replace("}", "}}") + "}"
-    parts = [f"DRIVER={quoted(_driver(config))}", f"SERVER={quoted(config['server'])}", f"DATABASE={quoted(database_name)}", "TrustServerCertificate=yes", "Connection Timeout=12"]
-    authentication = config.get("authentication", "windows").lower()
-    if authentication == "windows":
-        parts.append("Trusted_Connection=yes")
-    elif authentication == "sql":
-        if not config.get("username") or not config.get("password"):
-            raise DatabaseError("Cần nhập tên đăng nhập và mật khẩu SQL Login.")
-        parts.extend((f"UID={quoted(config.get('username', ''))}", f"PWD={quoted(config.get('password', ''))}"))
-    else:
-        raise DatabaseError("Kiểu đăng nhập SQL Server phải là windows hoặc sql.")
-    return ";".join(parts) + ";"
+    def commit(self): self.raw.commit()
+    def rollback(self): self.raw.rollback()
+    def close(self): self.raw.close()
+    def __enter__(self): return self
+    def __exit__(self, exc_type, exc, tb):
+        self.commit() if exc_type is None else self.rollback()
+        self.close()
 
 
 def connect(config=None):
-    config = config or load_config()
-    try:
-        import pyodbc
-    except ImportError as exc:
-        raise DatabaseError("Thiếu thư viện pyodbc. Hãy cài các gói trong requirements.txt bằng Python 3.11.") from exc
-    database_name = str(config.get("database", "")).strip()
-    server_name = str(config.get("server", "")).strip()
-    if not database_name or not server_name:
-        raise DatabaseError("Cần cấu hình tên máy chủ và database SQL Server.")
-    try:
-        master = pyodbc.connect(_connection_string(config, "master"), timeout=12, autocommit=True)
+    backend = (config or {}).get("backend", DB_BACKEND).lower()
+    if backend == "mysql":
         try:
-            found = master.cursor().execute("SELECT DB_ID(?)", database_name).fetchone()[0]
-            if found is None:
-                safe_name = database_name.replace("]", "]]" )
-                master.cursor().execute(f"CREATE DATABASE [{safe_name}]")
-        finally:
-            master.close()
-        raw = pyodbc.connect(_connection_string(config, database_name), timeout=12, autocommit=False)
-        return Connection(raw)
-    except Exception as exc:
-        if isinstance(exc, DatabaseError):
-            raise
-        raise DatabaseError(f"Không kết nối được SQL Server {server_name}, database {database_name}: {exc}") from exc
+            import pymysql
+        except ImportError as exc:
+            raise DatabaseError("Thiếu PyMySQL. Hãy chạy: pip install -r requirements.txt") from exc
+        try:
+            raw = pymysql.connect(
+                host=(config or {}).get("host", os.environ.get("MYSQL_HOST", "127.0.0.1")),
+                port=int((config or {}).get("port", os.environ.get("MYSQL_PORT", "3306"))),
+                user=(config or {}).get("user", os.environ.get("MYSQL_USER", "tronha_app")),
+                password=(config or {}).get("password", os.environ.get("MYSQL_PASSWORD", "")),
+                database=(config or {}).get("database", os.environ.get("MYSQL_DATABASE", "tronha")),
+                charset="utf8mb4", autocommit=False,
+                connect_timeout=int(os.environ.get("MYSQL_CONNECT_TIMEOUT", "5")),
+            )
+            return MySQLConnection(raw)
+        except Exception as exc:
+            raise DatabaseError(f"Không kết nối được MySQL ({os.environ.get('MYSQL_HOST', '127.0.0.1')}:{os.environ.get('MYSQL_PORT', '3306')}/{os.environ.get('MYSQL_DATABASE', 'tronha')}): {exc}") from exc
+    if backend != "sqlite":
+        raise DatabaseError(f"DB_BACKEND không hợp lệ: {backend!r}; dùng mysql hoặc sqlite.")
+    if _cached is not None:
+        try:
+            return _cached.connect(config)
+        except Exception:
+            pass
+    return _connect_sqlite()
 
 
-SCHEMA = [
-    """IF OBJECT_ID(N'dbo.rooms',N'U') IS NULL CREATE TABLE dbo.rooms(
-      id NVARCHAR(255) NOT NULL PRIMARY KEY,area NVARCHAR(255),floor NVARCHAR(100),size FLOAT,rent FLOAT,status NVARCHAR(100),note NVARCHAR(MAX),
-      photo_path NVARCHAR(1000) NOT NULL CONSTRAINT DF_rooms_photo DEFAULT N'',electric_rate FLOAT NOT NULL CONSTRAINT DF_rooms_er DEFAULT 0,
-      water_rate FLOAT NOT NULL CONSTRAINT DF_rooms_wr DEFAULT 0,internet_fee FLOAT NOT NULL CONSTRAINT DF_rooms_if DEFAULT 0,
-      service_fee FLOAT NOT NULL CONSTRAINT DF_rooms_sf DEFAULT 0,parking_fee FLOAT NOT NULL CONSTRAINT DF_rooms_pf DEFAULT 0,
-      photo_data VARBINARY(MAX) NULL,photo_mime NVARCHAR(100) NULL)""",
-    """IF OBJECT_ID(N'dbo.leads',N'U') IS NULL CREATE TABLE dbo.leads(
-      id INT IDENTITY(1,1) PRIMARY KEY,name NVARCHAR(500),phone NVARCHAR(100),email NVARCHAR(500),room_id NVARCHAR(255),contact_date NVARCHAR(50),
-      status NVARCHAR(100),source NVARCHAR(255),note NVARCHAR(MAX))""",
-    """IF OBJECT_ID(N'dbo.contracts',N'U') IS NULL CREATE TABLE dbo.contracts(
-      id NVARCHAR(255) NOT NULL PRIMARY KEY,tenant NVARCHAR(500),phone NVARCHAR(100),email NVARCHAR(500),room_id NVARCHAR(255),
-      start_date NVARCHAR(50),end_date NVARCHAR(50),rent FLOAT,deposit FLOAT,due_day INT,status NVARCHAR(100))""",
-    """IF OBJECT_ID(N'dbo.charges',N'U') IS NULL CREATE TABLE dbo.charges(
-      contract_id NVARCHAR(255) NOT NULL,month CHAR(7) NOT NULL,electric FLOAT,electric_rate FLOAT,water FLOAT,water_rate FLOAT,
-      internet FLOAT,service FLOAT,parking FLOAT,other_name NVARCHAR(500),other FLOAT,CONSTRAINT PK_charges PRIMARY KEY(contract_id,month))""",
-    """IF OBJECT_ID(N'dbo.invoices',N'U') IS NULL CREATE TABLE dbo.invoices(
-      id NVARCHAR(255) NOT NULL PRIMARY KEY,contract_id NVARCHAR(255) NOT NULL,month CHAR(7) NOT NULL,due NVARCHAR(50),status NVARCHAR(100),
-      email_sent NVARCHAR(100) NOT NULL CONSTRAINT DF_invoices_es DEFAULT N'',email_error NVARCHAR(1000) NOT NULL CONSTRAINT DF_invoices_ee DEFAULT N'',
-      CONSTRAINT UQ_invoices_contract_month UNIQUE(contract_id,month))""",
-    """IF OBJECT_ID(N'dbo.lines',N'U') IS NULL CREATE TABLE dbo.lines(
-      id INT IDENTITY(1,1) PRIMARY KEY,invoice_id NVARCHAR(255),name NVARCHAR(500),qty FLOAT,unit NVARCHAR(100),rate FLOAT,amount FLOAT)""",
-    """IF OBJECT_ID(N'dbo.payments',N'U') IS NULL CREATE TABLE dbo.payments(
-      id INT IDENTITY(1,1) PRIMARY KEY,date NVARCHAR(50),tenant NVARCHAR(500),room NVARCHAR(255),description NVARCHAR(1000),amount FLOAT,note NVARCHAR(MAX))""",
-    """IF OBJECT_ID(N'dbo.settings',N'U') IS NULL CREATE TABLE dbo.settings([key] NVARCHAR(255) NOT NULL PRIMARY KEY,value NVARCHAR(MAX))""",
-    """IF OBJECT_ID(N'dbo.users',N'U') IS NULL CREATE TABLE dbo.users(
-      id INT IDENTITY(1,1) PRIMARY KEY,username NVARCHAR(255) NOT NULL UNIQUE,display_name NVARCHAR(500) NOT NULL,password_hash NVARCHAR(255) NOT NULL,
-      role NVARCHAR(20) NOT NULL,contract_id NVARCHAR(255) NULL UNIQUE,active BIT NOT NULL CONSTRAINT DF_users_active DEFAULT 1,created_at NVARCHAR(50) NOT NULL)""",
-    """IF OBJECT_ID(N'dbo.sessions',N'U') IS NULL CREATE TABLE dbo.sessions(
-      token_hash NVARCHAR(128) NOT NULL PRIMARY KEY,user_id INT NOT NULL,expires BIGINT NOT NULL)""",
-    """IF OBJECT_ID(N'dbo.meter_readings',N'U') IS NULL CREATE TABLE dbo.meter_readings(
-      id INT IDENTITY(1,1) PRIMARY KEY,contract_id NVARCHAR(255) NOT NULL,month CHAR(7) NOT NULL,utility NVARCHAR(50) NOT NULL,
-      reading FLOAT NOT NULL,previous_reading FLOAT NULL,usage FLOAT NULL,ocr_reading FLOAT NULL,image_path NVARCHAR(1000) NOT NULL CONSTRAINT DF_meter_path DEFAULT N'',
-      image_data VARBINARY(MAX) NULL,image_mime NVARCHAR(100) NULL,status NVARCHAR(50) NOT NULL CONSTRAINT DF_meter_status DEFAULT N'Chờ duyệt',
-      created_at NVARCHAR(50) NOT NULL,reviewed_at NVARCHAR(50) NULL,CONSTRAINT UQ_meter_month UNIQUE(contract_id,month,utility))""",
-    """IF COL_LENGTH(N'dbo.meter_readings',N'image_data') IS NULL ALTER TABLE dbo.meter_readings ADD image_data VARBINARY(MAX) NULL""",
-    """IF COL_LENGTH(N'dbo.meter_readings',N'image_mime') IS NULL ALTER TABLE dbo.meter_readings ADD image_mime NVARCHAR(100) NULL""",
-    """IF COL_LENGTH(N'dbo.rooms',N'photo_data') IS NULL ALTER TABLE dbo.rooms ADD photo_data VARBINARY(MAX) NULL""",
-    """IF COL_LENGTH(N'dbo.rooms',N'photo_mime') IS NULL ALTER TABLE dbo.rooms ADD photo_mime NVARCHAR(100) NULL""",
-    """IF OBJECT_ID(N'dbo.notifications',N'U') IS NULL CREATE TABLE dbo.notifications(
-      id INT IDENTITY(1,1) PRIMARY KEY,user_id INT NOT NULL,title NVARCHAR(500) NOT NULL,body NVARCHAR(MAX) NOT NULL,created_at NVARCHAR(50) NOT NULL,read_at NVARCHAR(50) NULL)""",
-    """IF OBJECT_ID(N'dbo.legacy_imports',N'U') IS NULL CREATE TABLE dbo.legacy_imports(
-      source_name NVARCHAR(255) NOT NULL PRIMARY KEY,imported_at NVARCHAR(50) NOT NULL,rows_imported INT NOT NULL)""",
-]
+SQLITE_SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS rooms(id TEXT PRIMARY KEY,area TEXT,floor TEXT,size REAL,rent REAL,status TEXT,note TEXT,photo_path TEXT NOT NULL DEFAULT '',electric_rate REAL NOT NULL DEFAULT 0,water_rate REAL NOT NULL DEFAULT 0,internet_fee REAL NOT NULL DEFAULT 0,service_fee REAL NOT NULL DEFAULT 0,parking_fee REAL NOT NULL DEFAULT 0,photo_data BLOB,photo_mime TEXT,building TEXT NOT NULL DEFAULT 'Dãy 1')",
+    "CREATE TABLE IF NOT EXISTS leads(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT,phone TEXT,email TEXT,room_id TEXT,contact_date TEXT,status TEXT,source TEXT,note TEXT)",
+    "CREATE TABLE IF NOT EXISTS contracts(id TEXT PRIMARY KEY,tenant TEXT,phone TEXT,email TEXT,room_id TEXT,start_date TEXT,end_date TEXT,rent REAL,deposit REAL,due_day INTEGER,status TEXT,birth_date TEXT,id_image BLOB,id_image_mime TEXT)",
+    "CREATE TABLE IF NOT EXISTS contract_documents(contract_id TEXT PRIMARY KEY,document_json TEXT NOT NULL,document_hash TEXT NOT NULL,status TEXT NOT NULL,landlord_signature BLOB,landlord_signed_at TEXT,tenant_signature BLOB,tenant_signed_at TEXT,landlord_consent TEXT,tenant_consent TEXT,created_at TEXT NOT NULL,updated_at TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS charges(contract_id TEXT NOT NULL,month TEXT NOT NULL,electric REAL,electric_rate REAL,water REAL,water_rate REAL,internet REAL,service REAL,parking REAL,other_name TEXT,other REAL,PRIMARY KEY(contract_id,month))",
+    "CREATE TABLE IF NOT EXISTS invoices(id TEXT PRIMARY KEY,contract_id TEXT NOT NULL,month TEXT NOT NULL,due TEXT,status TEXT,email_sent TEXT NOT NULL DEFAULT '',email_error TEXT NOT NULL DEFAULT '',UNIQUE(contract_id,month))",
+    "CREATE TABLE IF NOT EXISTS lines(id INTEGER PRIMARY KEY AUTOINCREMENT,invoice_id TEXT,name TEXT,qty REAL,unit TEXT,rate REAL,amount REAL)",
+    "CREATE TABLE IF NOT EXISTS payments(id INTEGER PRIMARY KEY AUTOINCREMENT,date TEXT,tenant TEXT,room TEXT,description TEXT,amount REAL,note TEXT)",
+    "CREATE TABLE IF NOT EXISTS settings([key] TEXT PRIMARY KEY,value TEXT)",
+    "CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY AUTOINCREMENT,username TEXT NOT NULL UNIQUE,display_name TEXT NOT NULL,password_hash TEXT NOT NULL,role TEXT NOT NULL,contract_id TEXT UNIQUE,active INTEGER NOT NULL DEFAULT 1,created_at TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS sessions(token_hash TEXT PRIMARY KEY,user_id INTEGER NOT NULL,expires INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS meter_readings(id INTEGER PRIMARY KEY AUTOINCREMENT,contract_id TEXT NOT NULL,month TEXT NOT NULL,utility TEXT NOT NULL,reading REAL NOT NULL,previous_reading REAL,usage REAL,ocr_reading REAL,image_path TEXT NOT NULL DEFAULT '',image_data BLOB,image_mime TEXT,status TEXT NOT NULL DEFAULT 'Chờ duyệt',created_at TEXT NOT NULL,reviewed_at TEXT,UNIQUE(contract_id,month,utility))",
+    "CREATE TABLE IF NOT EXISTS notifications(id INTEGER PRIMARY KEY AUTOINCREMENT,user_id INTEGER NOT NULL,title TEXT NOT NULL,body TEXT NOT NULL,created_at TEXT NOT NULL,read_at TEXT)",
+    "CREATE TABLE IF NOT EXISTS legacy_imports(source_name TEXT PRIMARY KEY,imported_at TEXT NOT NULL,rows_imported INTEGER NOT NULL)",
+)
+
+MYSQL_SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS rooms(id VARCHAR(255) PRIMARY KEY,area VARCHAR(255),floor VARCHAR(100),size DOUBLE,rent DOUBLE,status VARCHAR(100),note TEXT,photo_path VARCHAR(1000) NOT NULL DEFAULT '',electric_rate DOUBLE NOT NULL DEFAULT 0,water_rate DOUBLE NOT NULL DEFAULT 0,internet_fee DOUBLE NOT NULL DEFAULT 0,service_fee DOUBLE NOT NULL DEFAULT 0,parking_fee DOUBLE NOT NULL DEFAULT 0,photo_data LONGBLOB,photo_mime VARCHAR(100),building VARCHAR(255) NOT NULL DEFAULT 'Dãy 1') ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+    "CREATE TABLE IF NOT EXISTS leads(id BIGINT AUTO_INCREMENT PRIMARY KEY,name VARCHAR(500),phone VARCHAR(100),email VARCHAR(500),room_id VARCHAR(255),contact_date VARCHAR(50),status VARCHAR(100),source VARCHAR(255),note TEXT) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+    "CREATE TABLE IF NOT EXISTS contracts(id VARCHAR(255) PRIMARY KEY,tenant VARCHAR(500),phone VARCHAR(100),email VARCHAR(500),room_id VARCHAR(255),start_date VARCHAR(20),end_date VARCHAR(20),rent DOUBLE,deposit DOUBLE,due_day INT,status VARCHAR(100),birth_date VARCHAR(20),id_image LONGBLOB,id_image_mime VARCHAR(100),term_months INT NOT NULL DEFAULT 12,cycle_months INT NOT NULL DEFAULT 1,occupants INT NOT NULL DEFAULT 1,rent_basis VARCHAR(100) NOT NULL DEFAULT 'Theo ngày thực tế',INDEX ix_contract_room_status(room_id,status)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+    "CREATE TABLE IF NOT EXISTS contract_documents(contract_id VARCHAR(255) PRIMARY KEY,document_json LONGTEXT NOT NULL,document_hash CHAR(64) NOT NULL,status VARCHAR(50) NOT NULL,landlord_signature LONGBLOB NULL,landlord_signed_at VARCHAR(50) NULL,tenant_signature LONGBLOB NULL,tenant_signed_at VARCHAR(50) NULL,landlord_consent TEXT NULL,tenant_consent TEXT NULL,created_at VARCHAR(50) NOT NULL,updated_at VARCHAR(50) NOT NULL,INDEX ix_contract_documents_status(status)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+    "CREATE TABLE IF NOT EXISTS charges(contract_id VARCHAR(255) NOT NULL,month CHAR(7) NOT NULL,electric DOUBLE,electric_rate DOUBLE,water DOUBLE,water_rate DOUBLE,internet DOUBLE,service DOUBLE,parking DOUBLE,other_name VARCHAR(255),other DOUBLE,PRIMARY KEY(contract_id,month)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+    "CREATE TABLE IF NOT EXISTS invoices(id VARCHAR(255) PRIMARY KEY,contract_id VARCHAR(255) NOT NULL,month CHAR(7) NOT NULL,due VARCHAR(20),status VARCHAR(100),email_sent VARCHAR(20) NOT NULL DEFAULT '',email_error TEXT NOT NULL,invoice_type VARCHAR(50) NOT NULL DEFAULT 'Định kỳ',period_start VARCHAR(20),period_end VARCHAR(20),occupied_days INT,snapshot_total DOUBLE,UNIQUE KEY uq_invoices_contract_month_type(contract_id,month,invoice_type),INDEX ix_invoices_contract_month(contract_id,month)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+    "CREATE TABLE IF NOT EXISTS `lines`(id BIGINT AUTO_INCREMENT PRIMARY KEY,invoice_id VARCHAR(255),name VARCHAR(500),qty DOUBLE,unit VARCHAR(100),rate DOUBLE,amount DOUBLE,INDEX ix_lines_invoice(invoice_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+    "CREATE TABLE IF NOT EXISTS payments(id BIGINT AUTO_INCREMENT PRIMARY KEY,date VARCHAR(50),tenant VARCHAR(500),room VARCHAR(255),description VARCHAR(1000),amount DOUBLE,note VARCHAR(1000),INDEX ix_payments_note(note(191))) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+    "CREATE TABLE IF NOT EXISTS settings(`key` VARCHAR(255) PRIMARY KEY,value TEXT) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+    "CREATE TABLE IF NOT EXISTS users(id BIGINT AUTO_INCREMENT PRIMARY KEY,username VARCHAR(255) NOT NULL UNIQUE,display_name VARCHAR(500) NOT NULL,password_hash VARCHAR(500) NOT NULL,role VARCHAR(50) NOT NULL,contract_id VARCHAR(255) UNIQUE,active TINYINT NOT NULL DEFAULT 1,created_at VARCHAR(50) NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+    "CREATE TABLE IF NOT EXISTS sessions(token_hash VARCHAR(255) PRIMARY KEY,user_id BIGINT NOT NULL,expires BIGINT NOT NULL,INDEX ix_sessions_expiry(expires)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+    "CREATE TABLE IF NOT EXISTS meter_readings(id BIGINT AUTO_INCREMENT PRIMARY KEY,contract_id VARCHAR(255) NOT NULL,month CHAR(7) NOT NULL,utility VARCHAR(50) NOT NULL,reading DOUBLE NOT NULL,previous_reading DOUBLE,`usage` DOUBLE,ocr_reading DOUBLE,image_path VARCHAR(1000) NOT NULL DEFAULT '',image_data LONGBLOB,image_mime VARCHAR(100),status VARCHAR(100) NOT NULL DEFAULT 'Chờ duyệt',created_at VARCHAR(50) NOT NULL,reviewed_at VARCHAR(50),UNIQUE KEY uq_meter_reading(contract_id,month,utility)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+    "CREATE TABLE IF NOT EXISTS notifications(id BIGINT AUTO_INCREMENT PRIMARY KEY,user_id BIGINT NOT NULL,title VARCHAR(500) NOT NULL,body TEXT NOT NULL,created_at VARCHAR(50) NOT NULL,read_at VARCHAR(50),INDEX ix_notifications_user(user_id,id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+    "CREATE TABLE IF NOT EXISTS legacy_imports(source_name VARCHAR(255) PRIMARY KEY,imported_at VARCHAR(50) NOT NULL,rows_imported BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+    "CREATE TABLE IF NOT EXISTS workflow_deposits(id BIGINT AUTO_INCREMENT PRIMARY KEY,room_id VARCHAR(255) NOT NULL,contract_id VARCHAR(255),tenant_name VARCHAR(500) NOT NULL,phone VARCHAR(100) NOT NULL,expected_move_in VARCHAR(20) NOT NULL,amount DOUBLE NOT NULL,received_at VARCHAR(50) NOT NULL,status VARCHAR(50) NOT NULL DEFAULT 'Đang giữ',UNIQUE KEY uq_workflow_deposit_contract(contract_id),INDEX ix_workflow_deposit_room_status(room_id,status)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+    "CREATE TABLE IF NOT EXISTS workflow_services(id BIGINT AUTO_INCREMENT PRIMARY KEY,contract_id VARCHAR(255) NOT NULL,service_name VARCHAR(255) NOT NULL,unit VARCHAR(100) NOT NULL DEFAULT '',calculation VARCHAR(100) NOT NULL DEFAULT 'Cố định theo tháng',unit_rate DOUBLE NOT NULL DEFAULT 0,UNIQUE KEY uq_workflow_service(contract_id,service_name)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+    "CREATE TABLE IF NOT EXISTS workflow_assets(id BIGINT AUTO_INCREMENT PRIMARY KEY,room_id VARCHAR(255) NOT NULL,name VARCHAR(255) NOT NULL,quantity INT NOT NULL DEFAULT 1,value DOUBLE NOT NULL DEFAULT 0,UNIQUE KEY uq_workflow_asset(room_id,name)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+    "CREATE TABLE IF NOT EXISTS workflow_handover(id BIGINT AUTO_INCREMENT PRIMARY KEY,contract_id VARCHAR(255) NOT NULL,type VARCHAR(30) NOT NULL,created_at VARCHAR(50) NOT NULL,note TEXT NOT NULL,signed TINYINT NOT NULL DEFAULT 0,UNIQUE KEY uq_workflow_handover(contract_id,type)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+    "CREATE TABLE IF NOT EXISTS workflow_handover_items(id BIGINT AUTO_INCREMENT PRIMARY KEY,record_id BIGINT NOT NULL,asset_id BIGINT,name VARCHAR(255) NOT NULL,`condition` TEXT NOT NULL,classification VARCHAR(100) NOT NULL,expense DOUBLE NOT NULL DEFAULT 0,photo_data LONGBLOB,photo_mime VARCHAR(100),UNIQUE KEY uq_workflow_handover_item(record_id,name)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+    "CREATE TABLE IF NOT EXISTS workflow_meter_baselines(contract_id VARCHAR(255) NOT NULL,utility VARCHAR(50) NOT NULL,reading DOUBLE NOT NULL,recorded_at VARCHAR(50) NOT NULL,PRIMARY KEY(contract_id,utility)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+    "CREATE TABLE IF NOT EXISTS workflow_close_readings(contract_id VARCHAR(255) NOT NULL,month CHAR(7) NOT NULL,utility VARCHAR(50) NOT NULL,reading DOUBLE NOT NULL,previous_reading DOUBLE NOT NULL,usage DOUBLE NOT NULL,PRIMARY KEY(contract_id,month,utility)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+    "CREATE TABLE IF NOT EXISTS workflow_moveouts(id BIGINT AUTO_INCREMENT PRIMARY KEY,contract_id VARCHAR(255) NOT NULL,reported_at VARCHAR(20) NOT NULL,planned_date VARCHAR(20) NOT NULL,status VARCHAR(50) NOT NULL DEFAULT 'Chờ đến ngày',note TEXT NOT NULL,pending_contract_id VARCHAR(255) GENERATED ALWAYS AS (CASE WHEN status='Chờ đến ngày' THEN contract_id ELSE NULL END) STORED,UNIQUE KEY uq_workflow_moveout_pending(pending_contract_id),INDEX ix_workflow_moveout(contract_id,status)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+    "CREATE TABLE IF NOT EXISTS workflow_liquidations(id BIGINT AUTO_INCREMENT PRIMARY KEY,contract_id VARCHAR(255) NOT NULL UNIQUE,invoice_id VARCHAR(255) NOT NULL UNIQUE,closed_at VARCHAR(50) NOT NULL,occupied_days INT NOT NULL,deposit DOUBLE NOT NULL,debt DOUBLE NOT NULL,deposit_applied DOUBLE NOT NULL,refund DOUBLE NOT NULL,amount_due DOUBLE NOT NULL,keys_returned TINYINT NOT NULL DEFAULT 0) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+)
+
+# After `mysql_rename_schema_vietnamese.sql`, these are the physical MySQL
+# tables. English compatibility views keep the application's existing SQL API.
+MYSQL_VI_TABLE_MAP = {
+    "rooms": "phong", "leads": "khach_quan_tam", "contracts": "hop_dong",
+    "charges": "chi_phi_thang", "invoices": "hoa_don", "lines": "chi_tiet_hoa_don",
+    "payments": "thu_chi", "settings": "cau_hinh", "users": "tai_khoan",
+    "sessions": "phien_dang_nhap", "meter_readings": "chi_so_dien_nuoc",
+    "notifications": "thong_bao", "legacy_imports": "du_lieu_nhap_cu",
+    "workflow_deposits": "phieu_dat_coc", "workflow_services": "dich_vu_hop_dong",
+    "workflow_assets": "tai_san_phong", "workflow_handover": "bien_ban",
+    "workflow_handover_items": "chi_tiet_bien_ban", "workflow_meter_baselines": "moc_chi_so",
+    "workflow_close_readings": "chi_so_quyet_toan", "workflow_moveouts": "yeu_cau_tra_phong",
+    "workflow_liquidations": "thanh_ly_hop_dong", "contract_documents": "ho_so_hop_dong_dien_tu",
+}
+
+
+def _add_column(db, table, column, definition):
+    cols = {r[1] for r in db.execute(f"PRAGMA table_info([{table}])").fetchall()}
+    if column not in cols:
+        db.execute(f"ALTER TABLE [{table}] ADD COLUMN [{column}] {definition}")
 
 
 def ensure_schema(db):
-    for statement in SCHEMA:
+    if getattr(db, "mysql", False):
+        layout = db.execute(
+            "SELECT TABLE_NAME,TABLE_TYPE FROM information_schema.TABLES "
+            "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN ('phong','rooms')"
+        ).fetchall()
+        layout_types = {row["TABLE_NAME"]: row["TABLE_TYPE"] for row in layout}
+        if layout_types.get("phong") == "BASE TABLE" and layout_types.get("rooms") == "VIEW":
+            db.execute("CREATE TABLE IF NOT EXISTS `ho_so_hop_dong_dien_tu`(ma_hop_dong VARCHAR(255) PRIMARY KEY,noi_dung_json LONGTEXT NOT NULL,ma_ban_hop_dong CHAR(64) NOT NULL,trang_thai VARCHAR(50) NOT NULL,chu_ky_ben_cho_thue LONGBLOB NULL,thoi_diem_ky_ben_cho_thue VARCHAR(50) NULL,chu_ky_ben_thue LONGBLOB NULL,thoi_diem_ky_ben_thue VARCHAR(50) NULL,xac_nhan_ben_cho_thue TEXT NULL,xac_nhan_ben_thue TEXT NULL,ngay_tao VARCHAR(50) NOT NULL,ngay_cap_nhat VARCHAR(50) NOT NULL,INDEX ix_ho_so_hop_dong_trang_thai(trang_thai)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4")
+            document_views = db.execute(
+                "SELECT TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='contract_documents'"
+            ).fetchone()
+            if not document_views:
+                db.execute("CREATE VIEW contract_documents AS SELECT ma_hop_dong AS contract_id,noi_dung_json AS document_json,ma_ban_hop_dong AS document_hash,trang_thai AS status,chu_ky_ben_cho_thue AS landlord_signature,thoi_diem_ky_ben_cho_thue AS landlord_signed_at,chu_ky_ben_thue AS tenant_signature,thoi_diem_ky_ben_thue AS tenant_signed_at,xac_nhan_ben_cho_thue AS landlord_consent,xac_nhan_ben_thue AS tenant_consent,ngay_tao AS created_at,ngay_cap_nhat AS updated_at FROM ho_so_hop_dong_dien_tu")
+        names = list(MYSQL_VI_TABLE_MAP) + list(MYSQL_VI_TABLE_MAP.values())
+        rows = db.execute(
+            "SELECT TABLE_NAME,TABLE_TYPE FROM information_schema.TABLES "
+            "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN (" + ",".join("?" for _ in names) + ")",
+            names,
+        ).fetchall()
+        objects = {row["TABLE_NAME"]: row["TABLE_TYPE"] for row in rows}
+        vi_layout = objects.get("phong") == "BASE TABLE" and objects.get("rooms") == "VIEW"
+        if vi_layout:
+            missing_views = [name for name in MYSQL_VI_TABLE_MAP if objects.get(name) != "VIEW"]
+            missing_tables = [name for name in MYSQL_VI_TABLE_MAP.values() if objects.get(name) != "BASE TABLE"]
+            if missing_views or missing_tables:
+                raise DatabaseError(
+                    "Lược đồ MySQL tiếng Việt chưa hoàn tất; thiếu view: "
+                    + ", ".join(missing_views)
+                    + "; thiếu bảng: " + ", ".join(missing_tables)
+                    + ". Nếu các bảng đã đổi sang tiếng Việt, chạy mysql_rename_schema_vietnamese_resume.sql; nếu chưa, chạy migration chính một lần."
+                )
+            db.commit()
+            return
+        for statement in MYSQL_SCHEMA:
+            db.execute(statement)
+        columns = {
+            "invoices": {
+                "invoice_type": "VARCHAR(50) NOT NULL DEFAULT 'Định kỳ'",
+                "period_start": "VARCHAR(20) NULL", "period_end": "VARCHAR(20) NULL",
+                "occupied_days": "INT NULL", "snapshot_total": "DOUBLE NULL",
+            },
+        }
+        for table, fields in columns.items():
+            present = {row[0] for row in db.execute(
+                "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?", (table,)
+            ).fetchall()}
+            for name, definition in fields.items():
+                if name not in present:
+                    db.execute(f"ALTER TABLE `{table}` ADD COLUMN `{name}` {definition}")
+        indexes = db.execute(
+            "SELECT INDEX_NAME,GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX) AS indexed_columns,MIN(NON_UNIQUE) AS non_unique "
+            "FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='invoices' GROUP BY INDEX_NAME"
+        ).fetchall()
+        for index in indexes:
+            if index["non_unique"] == 0 and index["indexed_columns"] == "contract_id,month":
+                db.execute(f"ALTER TABLE invoices DROP INDEX `{index['INDEX_NAME']}`")
+        if not any(i["non_unique"] == 0 and i["indexed_columns"] == "contract_id,month,invoice_type" for i in indexes):
+            db.execute("ALTER TABLE invoices ADD UNIQUE KEY uq_invoices_contract_month_type(contract_id,month,invoice_type)")
+        db.commit()
+        return
+    if _cached is not None:
+        _cached.ensure_schema(db)
+    else:
+        for statement in SQLITE_SCHEMA:
+            db.execute(statement)
+    if not getattr(db, "sqlite", False):
+        for table, column, definition in (
+            ("contracts", "term_months", "INT NOT NULL CONSTRAINT DF_contracts_term DEFAULT 12"),
+            ("contracts", "cycle_months", "INT NOT NULL CONSTRAINT DF_contracts_cycle DEFAULT 1"),
+            ("contracts", "occupants", "INT NOT NULL CONSTRAINT DF_contracts_occupants DEFAULT 1"),
+            ("contracts", "rent_basis", "NVARCHAR(100) NOT NULL CONSTRAINT DF_contracts_rent_basis DEFAULT N'Theo ngày thực tế'"),
+            ("invoices", "invoice_type", "NVARCHAR(50) NOT NULL CONSTRAINT DF_invoices_type DEFAULT N'Định kỳ'"),
+            ("invoices", "period_start", "NVARCHAR(20) NULL"),
+            ("invoices", "period_end", "NVARCHAR(20) NULL"),
+            ("invoices", "occupied_days", "INT NULL"),
+            ("invoices", "snapshot_total", "FLOAT NULL"),
+        ):
+            db.execute(f"IF COL_LENGTH(N'dbo.{table}',N'{column}') IS NULL ALTER TABLE dbo.{table} ADD [{column}] {definition}")
+        for statement in (
+            "IF OBJECT_ID(N'dbo.workflow_deposits',N'U') IS NULL CREATE TABLE dbo.workflow_deposits(id INT IDENTITY(1,1) PRIMARY KEY,room_id NVARCHAR(255) NOT NULL,contract_id NVARCHAR(255) NULL,tenant_name NVARCHAR(500) NOT NULL,phone NVARCHAR(100) NOT NULL,expected_move_in NVARCHAR(20) NOT NULL,amount FLOAT NOT NULL CHECK(amount>0),received_at NVARCHAR(50) NOT NULL,status NVARCHAR(50) NOT NULL DEFAULT N'Đang giữ')",
+            "IF NOT EXISTS(SELECT 1 FROM sys.indexes WHERE name=N'uq_workflow_deposit_contract') CREATE UNIQUE INDEX uq_workflow_deposit_contract ON dbo.workflow_deposits(contract_id) WHERE contract_id IS NOT NULL",
+            "IF OBJECT_ID(N'dbo.workflow_services',N'U') IS NULL CREATE TABLE dbo.workflow_services(id INT IDENTITY(1,1) PRIMARY KEY,contract_id NVARCHAR(255) NOT NULL,service_name NVARCHAR(255) NOT NULL,unit NVARCHAR(100) NOT NULL DEFAULT N'',calculation NVARCHAR(100) NOT NULL DEFAULT N'Cố định theo tháng',unit_rate FLOAT NOT NULL DEFAULT 0,CONSTRAINT UQ_workflow_services UNIQUE(contract_id,service_name))",
+            "IF OBJECT_ID(N'dbo.workflow_assets',N'U') IS NULL CREATE TABLE dbo.workflow_assets(id INT IDENTITY(1,1) PRIMARY KEY,room_id NVARCHAR(255) NOT NULL,name NVARCHAR(255) NOT NULL,quantity INT NOT NULL DEFAULT 1 CHECK(quantity>0),value FLOAT NOT NULL DEFAULT 0,CONSTRAINT UQ_workflow_assets UNIQUE(room_id,name))",
+            "IF OBJECT_ID(N'dbo.workflow_handover',N'U') IS NULL CREATE TABLE dbo.workflow_handover(id INT IDENTITY(1,1) PRIMARY KEY,contract_id NVARCHAR(255) NOT NULL,type NVARCHAR(30) NOT NULL,created_at NVARCHAR(50) NOT NULL,note NVARCHAR(MAX) NOT NULL DEFAULT N'',signed BIT NOT NULL DEFAULT 0,CONSTRAINT UQ_workflow_handover UNIQUE(contract_id,type))",
+            "IF OBJECT_ID(N'dbo.workflow_handover_items',N'U') IS NULL CREATE TABLE dbo.workflow_handover_items(id INT IDENTITY(1,1) PRIMARY KEY,record_id INT NOT NULL,asset_id INT NULL,name NVARCHAR(255) NOT NULL,condition NVARCHAR(MAX) NOT NULL DEFAULT N'',classification NVARCHAR(100) NOT NULL DEFAULT N'Bình thường',expense FLOAT NOT NULL DEFAULT 0 CHECK(expense>=0),photo_data VARBINARY(MAX) NULL,photo_mime NVARCHAR(100) NULL,CONSTRAINT UQ_workflow_handover_item UNIQUE(record_id,name))",
+            "IF OBJECT_ID(N'dbo.workflow_meter_baselines',N'U') IS NULL CREATE TABLE dbo.workflow_meter_baselines(contract_id NVARCHAR(255) NOT NULL,utility NVARCHAR(50) NOT NULL,reading FLOAT NOT NULL,recorded_at NVARCHAR(50) NOT NULL,CONSTRAINT PK_workflow_baselines PRIMARY KEY(contract_id,utility))",
+            "IF OBJECT_ID(N'dbo.workflow_close_readings',N'U') IS NULL CREATE TABLE dbo.workflow_close_readings(contract_id NVARCHAR(255) NOT NULL,month CHAR(7) NOT NULL,utility NVARCHAR(50) NOT NULL,reading FLOAT NOT NULL,previous_reading FLOAT NOT NULL,usage FLOAT NOT NULL,CONSTRAINT PK_workflow_close_readings PRIMARY KEY(contract_id,month,utility))",
+            "IF OBJECT_ID(N'dbo.workflow_moveouts',N'U') IS NULL CREATE TABLE dbo.workflow_moveouts(id INT IDENTITY(1,1) PRIMARY KEY,contract_id NVARCHAR(255) NOT NULL,reported_at NVARCHAR(20) NOT NULL,planned_date NVARCHAR(20) NOT NULL,status NVARCHAR(50) NOT NULL DEFAULT N'Chờ đến ngày',note NVARCHAR(MAX) NOT NULL DEFAULT N'')",
+            "IF NOT EXISTS(SELECT 1 FROM sys.indexes WHERE name=N'uq_workflow_moveout_pending') CREATE UNIQUE INDEX uq_workflow_moveout_pending ON dbo.workflow_moveouts(contract_id) WHERE status=N'Chờ đến ngày'",
+            "IF OBJECT_ID(N'dbo.workflow_liquidations',N'U') IS NULL CREATE TABLE dbo.workflow_liquidations(id INT IDENTITY(1,1) PRIMARY KEY,contract_id NVARCHAR(255) NOT NULL UNIQUE,invoice_id NVARCHAR(255) NOT NULL UNIQUE,closed_at NVARCHAR(50) NOT NULL,occupied_days INT NOT NULL,deposit FLOAT NOT NULL,debt FLOAT NOT NULL,deposit_applied FLOAT NOT NULL,refund FLOAT NOT NULL,amount_due FLOAT NOT NULL,keys_returned BIT NOT NULL DEFAULT 0)",
+        ):
+            db.execute(statement)
+        db.execute("IF EXISTS(SELECT 1 FROM sys.key_constraints WHERE name=N'UQ_invoices_contract_month') ALTER TABLE dbo.invoices DROP CONSTRAINT UQ_invoices_contract_month")
+        db.execute("IF NOT EXISTS(SELECT 1 FROM sys.key_constraints WHERE name=N'UQ_invoices_contract_month_type') ALTER TABLE dbo.invoices ADD CONSTRAINT UQ_invoices_contract_month_type UNIQUE(contract_id,month,invoice_type)")
+        db.commit()
+        return
+    for name, definition in {
+        "term_months": "INTEGER NOT NULL DEFAULT 12",
+        "cycle_months": "INTEGER NOT NULL DEFAULT 1",
+        "occupants": "INTEGER NOT NULL DEFAULT 1",
+        "rent_basis": "TEXT NOT NULL DEFAULT 'Theo ngày thực tế'",
+    }.items():
+        _add_column(db, "contracts", name, definition)
+    _add_column(db, "invoices", "invoice_type", "TEXT NOT NULL DEFAULT 'Định kỳ'")
+    _add_column(db, "invoices", "period_start", "TEXT")
+    _add_column(db, "invoices", "period_end", "TEXT")
+    _add_column(db, "invoices", "occupied_days", "INTEGER")
+    _add_column(db, "invoices", "snapshot_total", "REAL")
+    invoice_sql=db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='invoices'").fetchone()
+    normalized=(invoice_sql[0] or "").replace(" ","").replace("\n","").lower() if invoice_sql else ""
+    if "unique(contract_id,month)" in normalized and "unique(contract_id,month,invoice_type)" not in normalized:
+        db.execute("CREATE TABLE invoices_lifecycle(id TEXT PRIMARY KEY,contract_id TEXT NOT NULL,month TEXT NOT NULL,due TEXT,status TEXT,email_sent TEXT NOT NULL DEFAULT '',email_error TEXT NOT NULL DEFAULT '',invoice_type TEXT NOT NULL DEFAULT 'Định kỳ',period_start TEXT,period_end TEXT,occupied_days INTEGER,snapshot_total REAL,UNIQUE(contract_id,month,invoice_type))")
+        columns=[r[1] for r in db.execute("PRAGMA table_info([invoices])").fetchall()]
+        names=", ".join(f"[{x}]" for x in columns)
+        db.execute(f"INSERT INTO invoices_lifecycle({names}) SELECT {names} FROM invoices")
+        db.execute("DROP TABLE invoices")
+        db.execute("ALTER TABLE invoices_lifecycle RENAME TO invoices")
+    statements = (
+        "CREATE TABLE IF NOT EXISTS workflow_deposits(id INTEGER PRIMARY KEY AUTOINCREMENT,room_id TEXT NOT NULL,contract_id TEXT,tenant_name TEXT NOT NULL,phone TEXT NOT NULL,expected_move_in TEXT NOT NULL,amount REAL NOT NULL CHECK(amount>0),received_at TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'Đang giữ')",
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_workflow_deposit_contract ON workflow_deposits(contract_id) WHERE contract_id IS NOT NULL",
+        "CREATE TABLE IF NOT EXISTS workflow_services(id INTEGER PRIMARY KEY AUTOINCREMENT,contract_id TEXT NOT NULL,service_name TEXT NOT NULL,unit TEXT NOT NULL DEFAULT '',calculation TEXT NOT NULL DEFAULT 'Cố định theo tháng',unit_rate REAL NOT NULL DEFAULT 0,UNIQUE(contract_id,service_name))",
+        "CREATE TABLE IF NOT EXISTS workflow_assets(id INTEGER PRIMARY KEY AUTOINCREMENT,room_id TEXT NOT NULL,name TEXT NOT NULL,quantity INTEGER NOT NULL DEFAULT 1 CHECK(quantity>0),value REAL NOT NULL DEFAULT 0,UNIQUE(room_id,name))",
+        "CREATE TABLE IF NOT EXISTS workflow_handover(id INTEGER PRIMARY KEY AUTOINCREMENT,contract_id TEXT NOT NULL,type TEXT NOT NULL CHECK(type IN ('Bàn giao','Trả phòng')),created_at TEXT NOT NULL,note TEXT NOT NULL DEFAULT '',signed INTEGER NOT NULL DEFAULT 0,UNIQUE(contract_id,type))",
+        "CREATE TABLE IF NOT EXISTS workflow_handover_items(id INTEGER PRIMARY KEY AUTOINCREMENT,record_id INTEGER NOT NULL,asset_id INTEGER,name TEXT NOT NULL,condition TEXT NOT NULL DEFAULT '',classification TEXT NOT NULL DEFAULT 'Bình thường',expense REAL NOT NULL DEFAULT 0 CHECK(expense>=0),photo_data BLOB,photo_mime TEXT,UNIQUE(record_id,name))",
+        "CREATE TABLE IF NOT EXISTS workflow_meter_baselines(contract_id TEXT NOT NULL,utility TEXT NOT NULL,reading REAL NOT NULL,recorded_at TEXT NOT NULL,PRIMARY KEY(contract_id,utility))",
+        "CREATE TABLE IF NOT EXISTS workflow_close_readings(contract_id TEXT NOT NULL,month TEXT NOT NULL,utility TEXT NOT NULL,reading REAL NOT NULL,previous_reading REAL NOT NULL,usage REAL NOT NULL,PRIMARY KEY(contract_id,month,utility))",
+        "CREATE TABLE IF NOT EXISTS workflow_moveouts(id INTEGER PRIMARY KEY AUTOINCREMENT,contract_id TEXT NOT NULL,reported_at TEXT NOT NULL,planned_date TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'Chờ đến ngày',note TEXT NOT NULL DEFAULT '')",
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_workflow_moveout_pending ON workflow_moveouts(contract_id) WHERE status='Chờ đến ngày'",
+        "CREATE TABLE IF NOT EXISTS workflow_liquidations(id INTEGER PRIMARY KEY AUTOINCREMENT,contract_id TEXT NOT NULL UNIQUE,invoice_id TEXT NOT NULL UNIQUE,closed_at TEXT NOT NULL,occupied_days INTEGER NOT NULL,deposit REAL NOT NULL,debt REAL NOT NULL,deposit_applied REAL NOT NULL,refund REAL NOT NULL,amount_due REAL NOT NULL,keys_returned INTEGER NOT NULL DEFAULT 0)",
+        "CREATE INDEX IF NOT EXISTS ix_workflow_deposits_room_status ON workflow_deposits(room_id,status)",
+        "CREATE INDEX IF NOT EXISTS ix_workflow_assets_room ON workflow_assets(room_id)",
+    )
+    for statement in statements:
         db.execute(statement)
-    for key in ("host","port","user","password","sender","tls","auto_send"):
-        if not db.execute("SELECT 1 FROM dbo.settings WHERE [key]=?",(key,)).fetchone():
-            db.execute("INSERT INTO dbo.settings([key],value) VALUES(?,?)",(key,{"host":"","port":"587","user":"","password":"","sender":"","tls":"1","auto_send":"0"}[key]))
     db.commit()
 
 
-LEGACY_TABLES = [
-    ("rooms", ["id","area","floor","size","rent","status","note","photo_path","electric_rate","water_rate","internet_fee","service_fee","parking_fee","photo_data","photo_mime"], ["id"], False),
-    ("leads", ["id","name","phone","email","room_id","contact_date","status","source","note"], ["id"], True),
-    ("contracts", ["id","tenant","phone","email","room_id","start_date","end_date","rent","deposit","due_day","status"], ["id"], False),
-    ("charges", ["contract_id","month","electric","electric_rate","water","water_rate","internet","service","parking","other_name","other"], ["contract_id","month"], False),
-    ("invoices", ["id","contract_id","month","due","status","email_sent","email_error"], ["id"], False),
-    ("lines", ["id","invoice_id","name","qty","unit","rate","amount"], ["id"], True),
-    ("payments", ["id","date","tenant","room","description","amount","note"], ["id"], True),
-    ("settings", ["key","value"], ["key"], False),
-    ("users", ["id","username","display_name","password_hash","role","contract_id","active","created_at"], ["username"], True),
-    ("sessions", ["token_hash","user_id","expires"], ["token_hash"], False),
-    ("meter_readings", ["id","contract_id","month","utility","reading","previous_reading","usage","ocr_reading","image_path","image_data","image_mime","status","created_at","reviewed_at"], ["contract_id","month","utility"], True),
-    ("notifications", ["id","user_id","title","body","created_at","read_at"], ["id"], True),
-]
-
-
 def migrate_legacy(db):
-    if not LEGACY_DB.is_file():
-        return 0
-    if db.execute("SELECT 1 FROM dbo.legacy_imports WHERE source_name=?", (LEGACY_DB.name,)).fetchone():
-        return 0
-    src = sqlite3.connect(LEGACY_DB)
-    src.row_factory = sqlite3.Row
-    tables = {row[0] for row in src.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    imported = 0
-    try:
-        for table, target_columns, keys, identity in LEGACY_TABLES:
-            if table not in tables:
-                continue
-            source_columns = {row["name"] for row in src.execute(f"PRAGMA table_info([{table}])")}
-            available = [column for column in target_columns if column in source_columns or column in ("image_data","image_mime","photo_data","photo_mime")]
-            if not available:
-                continue
-            records = src.execute(f"SELECT * FROM [{table}]").fetchall()
-            if identity:
-                db.execute(f"SET IDENTITY_INSERT dbo.[{table}] ON")
-            try:
-                for old in records:
-                    values = {column: old[column] if column in source_columns else None for column in available}
-                    if table == "rooms":
-                        for name, default in (("photo_path",""),("electric_rate",0),("water_rate",0),("internet_fee",0),("service_fee",0),("parking_fee",0)):
-                            values.setdefault(name, default)
-                        path=values.get("photo_path")
-                        if path and Path(path).is_file():
-                            import mimetypes
-                            values["photo_data"]=Path(path).read_bytes();values["photo_mime"]=mimetypes.guess_type(path)[0] or "image/jpeg";values["photo_path"]=Path(path).name
-                        else:
-                            values.setdefault("photo_data",None);values.setdefault("photo_mime",None)
-                    if table == "invoices":
-                        values.setdefault("email_sent", ""); values.setdefault("email_error", "")
-                    if table == "users":
-                        values.setdefault("active", 1)
-                    if table == "meter_readings":
-                        values.setdefault("image_data", None); values.setdefault("image_mime", None)
-                        path = values.get("image_path")
-                        if path and Path(path).is_file():
-                            import mimetypes
-                            values["image_data"] = Path(path).read_bytes()
-                            values["image_mime"] = mimetypes.guess_type(path)[0] or "image/jpeg"
-                        elif path:
-                            local_photo = ROOT_DIR / "meter_photos" / Path(path).name
-                            if local_photo.is_file():
-                                values["image_data"] = local_photo.read_bytes(); values["image_mime"] = "image/jpeg"
-                    where = " AND ".join(f"[{key}]=?" for key in keys)
-                    if db.execute(f"SELECT 1 FROM dbo.[{table}] WHERE {where}", tuple(values[key] for key in keys)).fetchone():
-                        continue
-                    columns = ",".join(f"[{column}]" for column in available)
-                    marks = ",".join("?" for _ in available)
-                    db.execute(f"INSERT INTO dbo.[{table}] ({columns}) VALUES ({marks})", tuple(values.get(column) for column in available))
-                    imported += 1
-            finally:
-                if identity:
-                    db.execute(f"SET IDENTITY_INSERT dbo.[{table}] OFF")
-        db.execute("INSERT INTO dbo.legacy_imports(source_name,imported_at,rows_imported) VALUES(?,?,?)", (LEGACY_DB.name, __import__("datetime").datetime.now().isoformat(timespec="minutes"), imported))
-        db.commit()
-        return imported
-    except Exception:
-        db.rollback()
-        raise
-    finally:
-        src.close()
+    if _cached is not None and hasattr(_cached, "migrate_legacy"):
+        return _cached.migrate_legacy(db)

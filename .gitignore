@@ -5,9 +5,25 @@ tro_nha.db-shm
 tro_nha.db-wal
 meter_photos/
 sqlserver.json
+.env.mysql
 android-tenant/local.properties
 android-tenant/.gradle/
 android-tenant/build/
 android-tenant/app/build/
 *.apk
 .vscode/
+
+# Local credentials and generated data
+.env.mysql
+.env.*
+!.env.mysql.example
+*.sqlite3
+*.sqlite3-*
+*.sqlite
+*.b64
+.venv/
+.pnpm-store/
+.DS_Store
+
+node_modules/
+xcuserdata/

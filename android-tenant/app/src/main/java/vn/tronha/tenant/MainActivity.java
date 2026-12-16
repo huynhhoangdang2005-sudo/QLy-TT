@@ -19,6 +19,7 @@ import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.ImageView;
+import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -57,16 +58,16 @@ public class MainActivity extends Activity {
     private android.content.SharedPreferences prefs;
     private String token = "";
     private String customerName = "";
-    private String tab = "bills";
+    private String tab = "room";
     private String activeUtility = "";
     private String electricDataUrl = "";
     private String waterDataUrl = "";
     private Bitmap selectedBitmap;
     private LinearLayout page;
     private LinearLayout content;
-    private EditText serverInput;
     private EditText usernameInput;
     private EditText passwordInput;
+    private EditText serverInput;
     private EditText electricReading;
     private EditText waterReading;
     private Button electricSend;
@@ -78,6 +79,8 @@ public class MainActivity extends Activity {
     private TextView electricResult;
     private TextView waterResult;
     private boolean isLoading;
+    private LinearLayout roomList;
+    private String roomQuery = "";
 
     private final Runnable refreshTask = new Runnable() {
         @Override public void run() {
@@ -91,7 +94,7 @@ public class MainActivity extends Activity {
         prefs = getSharedPreferences("tenant", MODE_PRIVATE);
         token = prefs.getString("token", "");
         customerName = prefs.getString("name", "");
-        if (token.isEmpty()) showLogin(); else showHome();
+        showHome();
         handler.postDelayed(refreshTask, 5000);
     }
 
@@ -107,18 +110,17 @@ public class MainActivity extends Activity {
         LinearLayout root = column(); root.setPadding(dp(22), dp(24), dp(22), dp(24));
         root.setGravity(Gravity.CENTER_VERTICAL);
         scroll.addView(root);
-        TextView brand = text("⌂  Trọ Nhà", 24, GREEN, true); root.addView(brand);
+        TextView brand = text("⌂  Nhà trọ An Nhiên", 24, GREEN, true); root.addView(brand);
         TextView subtitle = text("Ứng dụng dành cho khách thuê", 14, MUTED, false); root.addView(subtitle, margin(0, 5, 0, 22));
         LinearLayout card = card(); card.setPadding(dp(20), dp(20), dp(20), dp(20)); root.addView(card, match());
         card.addView(text("Đăng nhập", 21, INK, true));
-        card.addView(text("Nhập địa chỉ máy chủ do quản lý cung cấp, cùng số điện thoại và mật khẩu của bạn.", 13, MUTED, false), margin(0, 8, 0, 14));
-        serverInput = field("Địa chỉ máy chủ, ví dụ http://192.168.1.5:8765", false);
-        serverInput.setText(prefs.getString("server", "")); card.addView(serverInput, margin(0, 5, 0, 10));
-        usernameInput = field("Số điện thoại / tên đăng nhập", false); card.addView(usernameInput, margin(0, 0, 0, 10));
+        serverInput = field("Địa chỉ máy chủ (vd. http://192.168.1.20:8765)", false);
+        serverInput.setText(prefs.getString("server", ""));
+        card.addView(serverInput, margin(0, 8, 0, 10));
+        usernameInput = field("Số điện thoại", false); card.addView(usernameInput, margin(0, 8, 0, 10));
         passwordInput = field("Mật khẩu", true); card.addView(passwordInput, margin(0, 0, 0, 14));
         Button login = primary("Đăng nhập"); card.addView(login, match());
         login.setOnClickListener(v -> login());
-        TextView hint = text("Điện thoại cần kết nối cùng Wi‑Fi với máy tính quản lý.", 12, MUTED, false); root.addView(hint, margin(3, 14, 3, 0));
         setContentView(scroll);
     }
 
@@ -126,7 +128,8 @@ public class MainActivity extends Activity {
         String base = serverInput.getText().toString().trim().replaceAll("/+$", "");
         String username = usernameInput.getText().toString().trim();
         String password = passwordInput.getText().toString();
-        if (base.isEmpty() || username.isEmpty() || password.isEmpty()) { toast("Nhập địa chỉ máy chủ, tên đăng nhập và mật khẩu."); return; }
+        if (base.isEmpty()) { toast("Ứng dụng chưa được cấu hình dịch vụ. Vui lòng liên hệ chủ trọ."); return; }
+        if (username.isEmpty() || password.isEmpty()) { toast("Nhập số điện thoại và mật khẩu."); return; }
         if (!base.startsWith("http://") && !base.startsWith("https://")) base = "http://" + base;
         final String apiBase = base;
         setBusy(true);
@@ -142,28 +145,161 @@ public class MainActivity extends Activity {
     }
 
     private void showHome() {
+        LinearLayout root = column(); root.setBackgroundColor(BG);
         ScrollView scroll = new ScrollView(this);
         page = column(); page.setBackgroundColor(BG); scroll.addView(page);
+        root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
         LinearLayout header = row(); header.setGravity(Gravity.CENTER_VERTICAL); header.setPadding(dp(18), dp(16), dp(18), dp(12));
-        LinearLayout brand = column(); brand.addView(text("Trọ Nhà", 20, INK, true));
-        brand.addView(text("Khách thuê", 11, MUTED, false)); header.addView(brand, new LinearLayout.LayoutParams(0, -2, 1));
-        Button logout = button("Đăng xuất", false); header.addView(logout); logout.setOnClickListener(v -> logout());
+        LinearLayout brand = column(); brand.addView(text("Nhà trọ An Nhiên", 20, INK, true));
+        brand.addView(text("Chốn ở của bạn, trong tầm tay", 11, MUTED, false)); header.addView(brand, new LinearLayout.LayoutParams(0, -2, 1));
+        Button account = button("♙", "account".equals(tab)); header.addView(account); account.setOnClickListener(v -> { tab="account"; showHome(); });
         page.addView(header);
         LinearLayout welcome = column(); welcome.setPadding(dp(20), dp(8), dp(20), dp(16));
-        welcome.addView(text("Xin chào" + (customerName.isEmpty() ? "" : ", " + customerName), 25, INK, true));
-        welcome.addView(text("Hóa đơn và dịch vụ phòng trọ của bạn", 13, MUTED, false), margin(0, 4, 0, 0)); page.addView(welcome);
-        LinearLayout nav = row(); nav.setPadding(dp(14), 0, dp(14), dp(12));
-        Button bills = button("Hóa đơn", "bills".equals(tab)); Button meters = button("Điện / Nước", "meters".equals(tab)); Button notes = button("Thông báo", "notices".equals(tab));
-        nav.addView(bills, new LinearLayout.LayoutParams(0, dp(44), 1)); nav.addView(meters, new LinearLayout.LayoutParams(0, dp(44), 1)); nav.addView(notes, new LinearLayout.LayoutParams(0, dp(44), 1));
-        page.addView(nav);
-        bills.setOnClickListener(v -> { tab="bills"; showHome(); loadHome(false); });
-        meters.setOnClickListener(v -> { tab="meters"; showHome(); loadReadings(); });
-        notes.setOnClickListener(v -> { tab="notices"; showHome(); loadNotifications(); });
+        if ("discover".equals(tab)) {
+            welcome.addView(text("Tìm một nơi để ở. Chọn một nơi để yêu.", 14, MUTED, false));
+        } else if ("room".equals(tab)) {
+            welcome.addView(text("Trang chủ", 25, INK, true));
+            welcome.addView(text(customerName.isEmpty() ? "Không gian thuê của bạn" : "Xin chào, " + customerName, 13, MUTED, false), margin(0, 4, 0, 0));
+        } else if ("meter".equals(tab)) {
+            welcome.addView(text("Gửi chỉ số", 25, INK, true));
+            welcome.addView(text("Gửi ảnh công tơ điện, nước để quản lý phê duyệt", 13, MUTED, false), margin(0, 4, 0, 0));
+        } else if ("bills".equals(tab)) {
+            welcome.addView(text("Hóa đơn", 25, INK, true));
+            welcome.addView(text("Theo dõi chi phí và hạn thanh toán", 13, MUTED, false), margin(0, 4, 0, 0));
+        } else if ("incident".equals(tab)) {
+            welcome.addView(text("Báo cáo sự cố", 25, INK, true));
+            welcome.addView(text("Gửi yêu cầu hỗ trợ đến chủ trọ", 13, MUTED, false), margin(0, 4, 0, 0));
+        } else if ("notices".equals(tab)) {
+            welcome.addView(text("Thông báo", 25, INK, true));
+            welcome.addView(text("Tin nhắn từ chủ trọ", 13, MUTED, false), margin(0, 4, 0, 0));
+        } else {
+            welcome.addView(text("Cá nhân", 25, INK, true));
+            welcome.addView(text(customerName.isEmpty() ? "Tài khoản khách thuê" : "Xin chào, " + customerName, 13, MUTED, false), margin(0, 4, 0, 0));
+        }
+        page.addView(welcome);
         content = column(); content.setPadding(dp(16), dp(2), dp(16), dp(28)); page.addView(content);
-        if ("bills".equals(tab)) loadHome(false);
-        else if ("meters".equals(tab)) showMeterForms();
-        else loadNotifications();
-        setContentView(scroll);
+        if ("room".equals(tab)) {
+            if (token.isEmpty()) showLoginPrompt("Đăng nhập để xem thông tin thuê và hóa đơn của bạn.");
+            else loadHome(false);
+        } else if ("meter".equals(tab)) {
+            if (token.isEmpty()) showLoginPrompt("Đăng nhập để gửi chỉ số điện nước cho quản lý phê duyệt.");
+            else showMeterForms();
+        } else if ("bills".equals(tab)) {
+            if (token.isEmpty()) showLoginPrompt("Đăng nhập để xem hóa đơn và hạn thanh toán.");
+            else loadHome(false);
+        } else if ("incident".equals(tab)) {
+            if (token.isEmpty()) showLoginPrompt("Đăng nhập để gửi báo cáo sự cố.");
+            else showIncidentForm();
+        } else if ("notices".equals(tab)) {
+            if(token.isEmpty()) showLoginPrompt("Đăng nhập để xem thông báo từ chủ trọ."); else loadNotifications();
+        } else showAccount();
+
+        LinearLayout nav = row(); nav.setBackgroundColor(Color.WHITE); nav.setPadding(dp(8), dp(6), dp(8), dp(6));
+        String[][] destinations = {{"⌂\nTrang chủ", "room"}, {"⚡\nGửi chỉ số", "meter"}, {"▤\nHóa đơn", "bills"}, {"♙\nCá nhân", "account"}};
+        for (String[] destination : destinations) {
+            Button item = button(destination[0], destination[1].equals(tab) || ("notices".equals(tab) && "account".equals(destination[1])));
+            item.setTextSize(11);
+            nav.addView(item, new LinearLayout.LayoutParams(0, dp(58), 1));
+            item.setOnClickListener(v -> { tab=destination[1]; showHome(); });
+        }
+        root.addView(nav);
+        setContentView(root);
+    }
+
+    private void showLoginPrompt(String message) {
+        LinearLayout box=card(); box.setPadding(dp(20),dp(20),dp(20),dp(20));
+        box.addView(text("Đăng nhập khách thuê",18,INK,true));
+        box.addView(text(message,13,MUTED,false),margin(0,7,0,13));
+        Button login=primary("Đăng nhập"); box.addView(login,match()); login.setOnClickListener(v->showLogin());
+        content.addView(box,match());
+    }
+
+    private void showAccount() {
+        if(token.isEmpty()) {
+            showLoginPrompt("Đăng nhập để xem thông tin cá nhân, hóa đơn và thông báo.");
+            return;
+        }
+        LinearLayout box=card(); box.setPadding(dp(18),dp(18),dp(18),dp(18));
+        box.addView(text("♙  "+(customerName.isEmpty()?"Khách thuê":customerName),18,INK,true));
+        box.addView(text("Tài khoản khách thuê Nhà trọ An Nhiên",12,MUTED,false),margin(0,6,0,14));
+        Button incident=button("Báo cáo sự cố",false);box.addView(incident,match());incident.setOnClickListener(v->{tab="incident";showHome();});
+        Button notices=button("Thông báo",false); box.addView(notices,match());
+        notices.setOnClickListener(v->{tab="notices";showHome();});
+        Button password=button("Đổi mật khẩu",false);box.addView(password,margin(0,8,0,0));password.setOnClickListener(v->showPasswordDialog());
+        Button logout=button("Đăng xuất",false); box.addView(logout,margin(0,8,0,0)); logout.setOnClickListener(v->logout());
+        content.addView(box,match());
+    }
+
+    private void showPasswordDialog(){
+        LinearLayout form=column();form.setPadding(dp(20),dp(10),dp(20),dp(4));
+        EditText current=field("Mật khẩu hiện tại",true);form.addView(current,margin(0,0,0,10));
+        EditText next=field("Mật khẩu mới (ít nhất 10 ký tự)",true);form.addView(next,margin(0,0,0,6));
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("Đổi mật khẩu").setView(form)
+                .setNegativeButton("Hủy",null).setPositiveButton("Lưu mật khẩu mới",null).create();
+        dialog.setOnShowListener(ignored->dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
+            String oldValue=current.getText().toString(),newValue=next.getText().toString();
+            if(oldValue.isEmpty()){current.setError("Nhập mật khẩu hiện tại");return;}
+            if(newValue.length()<10){next.setError("Mật khẩu mới cần ít nhất 10 ký tự");return;}
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(false);
+            executor.execute(()->{try{request(apiBase(),"/api/password",token,new JSONObject().put("old_password",oldValue).put("new_password",newValue));runOnUiThread(()->{toast("Đã cập nhật mật khẩu.");dialog.dismiss();});}catch(Exception e){runOnUiThread(()->{dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(true);toast(errorMessage(e));});}});
+        }));
+        dialog.show();
+    }
+
+    private void showDiscovery() {
+        EditText search=field("Bạn muốn sống ở đâu?",false); content.addView(search,margin(0,0,0,12));
+        roomList=column();content.addView(roomList);loadPublicRooms();
+        search.addTextChangedListener(new android.text.TextWatcher(){public void beforeTextChanged(CharSequence s,int st,int count,int after){}public void onTextChanged(CharSequence s,int st,int before,int count){roomQuery=s.toString();loadPublicRooms();}public void afterTextChanged(android.text.Editable e){}});
+    }
+
+    private void loadPublicRooms() {
+        if(roomList==null)return;
+        String query=roomQuery.trim().toLowerCase(new Locale("vi","VN"));
+        String base=apiBase();
+        if(base.isEmpty()){roomList.removeAllViews();roomList.addView(emptyCard("Đăng nhập để kết nối máy chủ của chủ trọ và tải danh sách phòng."));return;}
+        executor.execute(()->{
+            try {
+                JSONObject response=request(base,"/api/public/rooms",null,null);JSONArray rooms=response.optJSONArray("rooms");
+                runOnUiThread(()->{
+                    if(roomList==null)return;roomList.removeAllViews();int count=0;
+                    if(rooms!=null)for(int i=0;i<rooms.length();i++){
+                        JSONObject room=rooms.optJSONObject(i);if(room==null)continue;
+                        String id=room.optString("id"),building=room.optString("building"),note=room.optString("note");
+                        String searchable=(id+" "+building+" "+note).toLowerCase(new Locale("vi","VN"));
+                        if(query.isEmpty()||searchable.contains(query)){addRoomCard(roomList,room);count++;}
+                    }
+                    if(count==0)roomList.addView(emptyCard("Chưa có phòng trống phù hợp."));
+                });
+            }catch(Exception e){runOnUiThread(()->{if(roomList!=null){roomList.removeAllViews();roomList.addView(emptyCard("Không tải được danh sách phòng: "+errorMessage(e)));}});}
+        });
+    }
+
+    private void addRoomCard(LinearLayout list,JSONObject room) {
+        LinearLayout box=card(); box.setClipToOutline(true);
+        TextView icon=text("⌂",46,GREEN,true);icon.setGravity(Gravity.CENTER);icon.setBackgroundColor(Color.rgb(229,239,230));box.addView(icon,new LinearLayout.LayoutParams(-1,dp(150)));
+        LinearLayout details=column(); details.setPadding(dp(16),dp(13),dp(16),dp(15));
+        String id=room.optString("id"),building=room.optString("building"),note=room.optString("note");
+        String title=note.contains(".")?note.substring(0,note.indexOf('.')):"Phòng "+id;
+        details.addView(text(money(room.optDouble("rent"))+" / tháng",19,GREEN,true));
+        details.addView(text(title,16,INK,true),margin(0,5,0,0));
+        details.addView(text("⌖  "+building+" · Phòng "+id,12,MUTED,false),margin(0,5,0,0));
+        View divider=new View(this); divider.setBackgroundColor(BORDER); LinearLayout.LayoutParams dpLine=new LinearLayout.LayoutParams(-1,dp(1));dpLine.topMargin=dp(10);details.addView(divider,dpLine);
+        details.addView(text("□  "+room.optDouble("size")+" m²       ◉  Wifi",11,MUTED,false),margin(0,9,0,0));
+        box.addView(details); box.setOnClickListener(v->showRoomDetail(room));
+        list.addView(box,margin(0,0,0,14));
+    }
+
+    private void showRoomDetail(JSONObject room) {
+        LinearLayout details=column();details.setPadding(dp(18),dp(10),dp(18),dp(10));
+        String id=room.optString("id"),building=room.optString("building"),note=room.optString("note");
+        String title=note.contains(".")?note.substring(0,note.indexOf('.')):"Phòng "+id;
+        details.addView(text("Phòng trống",11,MUTED,true),margin(0,12,0,0));
+        details.addView(text(title,21,INK,true),margin(0,5,0,0));
+        details.addView(text(money(room.optDouble("rent"))+" / tháng",16,GREEN,true),margin(0,7,0,0));
+        details.addView(text(building+" · Phòng "+id+" · "+room.optDouble("size")+" m²",13,MUTED,false),margin(0,6,0,0));
+        details.addView(text(note,13,MUTED,false),margin(0,6,0,0));
+        details.addView(text("Điện "+money(room.optDouble("electric_rate"))+" / kWh · Nước "+money(room.optDouble("water_rate"))+" / m³ · Wifi "+money(room.optDouble("internet_fee"))+" / tháng",12,MUTED,false),margin(0,8,0,0));
+        new AlertDialog.Builder(this).setTitle("Chi tiết phòng").setView(details).setPositiveButton("Đóng",null).show();
     }
 
     private void showMeterForms() {
@@ -233,8 +369,7 @@ public class MainActivity extends Activity {
         if (best.isEmpty()) targetOcr.setText("Không nhận dạng rõ chỉ số. Vui lòng nhập thủ công.");
         else {
             best=best.replace(',', '.'); targetReading.setText(best);
-            targetOcr.setText("Đã đọc được " + best + "; đang tự gửi để tính hóa đơn. Nếu số sai, sửa bên dưới rồi gửi lại.");
-            if(targetSend!=null)sendReading(utility,targetReading,"Điện".equals(utility)?electricResult:waterResult,targetSend);
+            targetOcr.setText("Đã đọc được " + best + ". Hãy kiểm tra số rồi bấm gửi để quản lý phê duyệt.");
         }
     }
 
@@ -255,19 +390,16 @@ public class MainActivity extends Activity {
         String image="Điện".equals(utility)?electricDataUrl:waterDataUrl;
         if(image.isEmpty()) { toast("Chọn ảnh công tơ " + utility.toLowerCase() + " trước khi gửi."); return; }
         String value=reading;
-        button.setEnabled(false);result.setText("Đang cập nhật hóa đơn…");
+        button.setEnabled(false);result.setText("Đang gửi chỉ số để quản lý phê duyệt…");
         executor.execute(() -> {
             try {
                 JSONObject body=new JSONObject().put("utility",utility).put("reading",value).put("ocr_reading",value).put("image",image);
                 JSONObject response=request(apiBase(),"/api/readings",token,body);
                 runOnUiThread(() -> {
-                    boolean complete=response.optBoolean("complete",false);
-                    String message=complete
-                            ? "Đã cập nhật đủ điện nước. Hóa đơn tháng này: " + money(response.optDouble("invoice_total")) + "."
-                            : "Đã ghi nhận " + utility.toLowerCase() + ". Hóa đơn tạm tính: " + money(response.optDouble("invoice_total")) + "; sẽ hoàn tất khi có cả điện và nước.";
+                    String message="Đã gửi chỉ số " + utility.toLowerCase() + ". Hóa đơn sẽ cập nhật sau khi quản lý phê duyệt.";
                     button.setEnabled(true);
                     toast(message);
-                    tab="bills";
+                    tab="meter";
                     showHome();
                     loadReadings();
                 });
@@ -281,31 +413,75 @@ public class MainActivity extends Activity {
         executor.execute(() -> {
             try {
                 JSONObject result=request(apiBase(),"/api/invoices",token,null);JSONArray invoices=result.optJSONArray("invoices");
-                runOnUiThread(() -> { isLoading=false;if(content!=null&&"bills".equals(tab))renderInvoices(invoices); });
+                runOnUiThread(() -> { isLoading=false;if(content!=null&&("bills".equals(tab)||"room".equals(tab)))renderInvoices(invoices); });
             } catch(Exception e) { runOnUiThread(() -> { isLoading=false;if(showLoading)toast(errorMessage(e)); }); }
         });
     }
 
     private void renderInvoices(JSONArray invoices) {
         content.removeAllViews();
+        if("room".equals(tab)){
+            Button incident=primary("🛠  Báo cáo sự cố");content.addView(incident,margin(0,0,0,12));incident.setOnClickListener(v->{tab="incident";showHome();});
+        }
         if(invoices==null||invoices.length()==0){content.addView(emptyCard("Chưa có hóa đơn. Hóa đơn sẽ xuất hiện tại đây khi quản lý tạo."));return;}
         for(int i=0;i<invoices.length();i++){
             JSONObject invoice=invoices.optJSONObject(i);if(invoice==null)continue;
             LinearLayout box=card();box.setPadding(dp(16),dp(16),dp(16),dp(16));
             box.addView(text("PHÒNG "+invoice.optString("room")+"  ·  "+invoice.optString("month"),10,GREEN,true));
             box.addView(text("Hóa đơn tháng "+invoice.optString("month"),18,INK,true),margin(0,5,0,0));
-            TextView status=text(invoice.optString("status"),11,invoice.optString("status").equals("Chưa thanh toán")?GREEN:MUTED,true);box.addView(status,margin(0,4,0,0));
-            box.addView(text(money(invoice.optDouble("total")),23,INK,true),margin(0,10,0,2));
+            String statusText=invoice.optString("status");
+            TextView status=text(statusText,11,statusText.equals("Đã thanh toán")?GREEN:MUTED,true);box.addView(status,margin(0,4,0,0));
+            box.addView(text(money(invoice.optDouble("total")),25,INK,true),margin(0,10,0,2));
             box.addView(text("Hạn thanh toán: "+invoice.optString("due"),11,MUTED,false),margin(0,0,0,9));
+            LinearLayout details=new LinearLayout(this);details.setOrientation(LinearLayout.VERTICAL);details.setVisibility(View.GONE);
             JSONArray lines=invoice.optJSONArray("lines");if(lines!=null)for(int j=0;j<lines.length();j++){
                 JSONObject line=lines.optJSONObject(j);if(line==null)continue;
-                String detail=line.optString("name");String unit=line.optString("unit");
-                if("kWh".equals(unit)||"m³".equals(unit))detail+="  ·  "+line.optDouble("qty")+" "+unit+" × "+money(line.optDouble("rate"));
-                LinearLayout row=row();row.setPadding(0,dp(9),0,dp(9));row.addView(text(detail,12,MUTED,false),new LinearLayout.LayoutParams(0,-2,1));row.addView(text(money(line.optDouble("amount")),12,INK,true));box.addView(row);
-                View divider=new View(this);divider.setBackgroundColor(BORDER);box.addView(divider,new LinearLayout.LayoutParams(-1,dp(1)));
+                String detail=line.optString("name")+"  ·  "+line.optDouble("qty")+" "+line.optString("unit")+" × "+money(line.optDouble("rate"));
+                LinearLayout row=row();row.setPadding(0,dp(9),0,dp(9));row.addView(text(detail,12,MUTED,false),new LinearLayout.LayoutParams(0,-2,1));row.addView(text(money(line.optDouble("amount")),12,INK,true));details.addView(row);
+                View divider=new View(this);divider.setBackgroundColor(BORDER);details.addView(divider,new LinearLayout.LayoutParams(-1,dp(1)));
+            }
+            Button detailButton=button("Chi tiết các khoản phí",false);box.addView(detailButton,margin(0,4,0,2));
+            detailButton.setOnClickListener(v->{boolean open=details.getVisibility()!=View.VISIBLE;details.setVisibility(open?View.VISIBLE:View.GONE);detailButton.setText(open?"Ẩn chi tiết":"Chi tiết các khoản phí");});
+            box.addView(details);
+            if("Chưa thanh toán".equals(statusText)||"Chờ thanh toán".equals(statusText)){
+                Button pay=primary("Chờ thanh toán".equals(statusText)?"Mở mã QR":"Thanh toán bằng QR");box.addView(pay,margin(0,10,0,0));
+                pay.setOnClickListener(v->requestInvoicePayment(invoice.optString("id")));
+            }else if("Chờ xác nhận thanh toán".equals(statusText)){
+                TextView pending=text("Đã gửi xác nhận · Đang chờ chủ trọ kiểm tra",12,MUTED,true);box.addView(pending,margin(0,10,0,0));
             }
             content.addView(box,margin(0,0,0,12));
         }
+    }
+
+    private void showIncidentForm(){
+        LinearLayout box=card();box.setPadding(dp(18),dp(18),dp(18),dp(18));
+        String[] categories={"Điện, nước","Wifi","Gửi xe","Thiết bị phòng","Khác"};
+        android.widget.Spinner picker=new android.widget.Spinner(this);android.widget.ArrayAdapter<String> adapter=new android.widget.ArrayAdapter<>(this,android.R.layout.simple_spinner_dropdown_item,categories);picker.setAdapter(adapter);box.addView(text("Loại sự cố",13,INK,true));box.addView(picker,margin(0,6,0,12));
+        EditText detail=field("Mô tả tình trạng và vị trí xảy ra",false);detail.setSingleLine(false);detail.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_MULTI_LINE|InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);detail.setMinLines(5);detail.setGravity(Gravity.TOP|Gravity.START);box.addView(detail,margin(0,0,0,12));
+        Button submit=primary("Gửi báo cáo sự cố");box.addView(submit,match());
+        submit.setOnClickListener(v->{String value=detail.getText().toString().trim();String category=picker.getSelectedItem().toString();if(value.length()<5){toast("Mô tả sự cố cần ít nhất 5 ký tự.");return;}submit.setEnabled(false);executor.execute(()->{try{JSONObject body=new JSONObject().put("category",category).put("detail",value);JSONObject response=request(apiBase(),"/api/incidents",token,body);runOnUiThread(()->{submit.setEnabled(true);toast(response.optString("message","Đã gửi báo cáo sự cố."));tab="room";showHome();});}catch(Exception e){runOnUiThread(()->{submit.setEnabled(true);toast(errorMessage(e));});}});});
+        content.addView(box,match());
+    }
+
+    private void requestInvoicePayment(String invoiceId){
+        executor.execute(()->{try{JSONObject body=new JSONObject();body.put("invoice",invoiceId);JSONObject result=request(apiBase(),"/api/invoices/pay",token,body);runOnUiThread(()->{showPaymentQr(result);loadHome(false);});}catch(Exception e){runOnUiThread(()->toast(errorMessage(e)));}});
+    }
+
+    private void showPaymentQr(JSONObject payment){
+        LinearLayout box=new LinearLayout(this);box.setOrientation(LinearLayout.VERTICAL);box.setPadding(dp(20),dp(12),dp(20),dp(8));
+        TextView amount=text(money(payment.optDouble("amount")),25,GREEN,true);amount.setGravity(Gravity.CENTER);box.addView(amount,margin(0,0,0,8));
+        ImageView qr=new ImageView(this);qr.setAdjustViewBounds(true);qr.setScaleType(ImageView.ScaleType.FIT_CENTER);box.addView(qr,new LinearLayout.LayoutParams(-1,dp(300)));
+        TextView account=text(payment.optString("bank")+" · "+payment.optString("account_name")+"\n"+payment.optString("account"),12,INK,true);account.setGravity(Gravity.CENTER);box.addView(account,margin(0,8,0,0));
+        TextView reference=text("Nội dung chuyển khoản: "+payment.optString("reference"),13,GREEN,true);reference.setGravity(Gravity.CENTER);box.addView(reference,margin(0,8,0,0));
+        boolean autoConfirmation=payment.optBoolean("auto_confirmation",false);
+        box.addView(text(autoConfirmation?"Quét QR và giữ nguyên số tiền, nội dung. Hệ thống tự xác nhận khi ngân hàng gửi thông báo.":"Quét QR, chuyển khoản đúng số tiền. Sau đó bấm Tôi đã chuyển khoản để chủ trọ xác nhận.",11,MUTED,false),margin(0,10,0,0));
+        new AlertDialog.Builder(this).setTitle("Thanh toán hóa đơn").setView(box).setNegativeButton("Đóng",null)
+                .setPositiveButton(autoConfirmation?"Chưa cập nhật? Báo đã chuyển khoản":"Tôi đã chuyển khoản",(d,w)->reportInvoicePayment(payment.optString("invoice"))).show();
+        executor.execute(()->{try{HttpURLConnection connection=(HttpURLConnection)new URL(payment.optString("qr_url")).openConnection();connection.setConnectTimeout(12000);connection.setReadTimeout(12000);Bitmap bitmap=BitmapFactory.decodeStream(connection.getInputStream());connection.disconnect();runOnUiThread(()->{if(bitmap!=null)qr.setImageBitmap(bitmap);});}catch(Exception e){runOnUiThread(()->toast("Không tải được mã QR. Kiểm tra kết nối Internet."));}});
+    }
+
+    private void reportInvoicePayment(String invoiceId){
+        executor.execute(()->{try{JSONObject body=new JSONObject().put("invoice",invoiceId);request(apiBase(),"/api/invoices/payment-report",token,body);runOnUiThread(()->{toast("Đã báo chuyển khoản. Chủ trọ sẽ xác nhận sau khi kiểm tra.");tab="bills";loadHome(false);});}catch(Exception e){runOnUiThread(()->toast(errorMessage(e)));}});
     }
 
     private void loadReadings() {
@@ -338,10 +514,10 @@ public class MainActivity extends Activity {
     }
 
     private String apiBase(){return prefs.getString("server","");}
-    private void logout(){executor.execute(()->{try{request(apiBase(),"/api/logout",token,new JSONObject());}catch(Exception ignored){}runOnUiThread(()->{token="";customerName="";prefs.edit().remove("token").remove("name").apply();showLogin();});});}
+    private void logout(){executor.execute(()->{try{request(apiBase(),"/api/logout",token,new JSONObject());}catch(Exception ignored){}runOnUiThread(()->{token="";customerName="";prefs.edit().remove("token").remove("name").apply();tab="account";showHome();});});}
     private String money(double value){return currency.format(value)+" ₫";}
     private String errorMessage(Exception e){String m=e.getMessage();return m==null?"Không kết nối được máy chủ.":m;}
-    private void setBusy(boolean busy){if(serverInput!=null)serverInput.setEnabled(!busy);if(usernameInput!=null)usernameInput.setEnabled(!busy);if(passwordInput!=null)passwordInput.setEnabled(!busy);}
+    private void setBusy(boolean busy){if(usernameInput!=null)usernameInput.setEnabled(!busy);if(passwordInput!=null)passwordInput.setEnabled(!busy);}
     private void toast(String message){Toast.makeText(this,message,Toast.LENGTH_LONG).show();}
     private TextView emptyCard(String message){LinearLayout box=card();box.setPadding(dp(18),dp(22),dp(18),dp(22));TextView t=text(message,13,MUTED,false);box.addView(t);return t;}
     private LinearLayout column(){LinearLayout l=new LinearLayout(this);l.setOrientation(LinearLayout.VERTICAL);return l;}
