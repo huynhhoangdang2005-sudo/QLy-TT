@@ -5,12 +5,15 @@ Run app.py on the property manager's computer, then open the displayed address.
 from __future__ import annotations
 
 import base64
+import email.message
 import hashlib
 import hmac
 import json
 import mimetypes
 import os
 import secrets
+import smtplib
+import ssl
 import subprocess
 import threading
 import time
@@ -121,6 +124,49 @@ def _contract_signature(data):
     return raw
 
 
+def _issue_demo_contract_otp(db, contract_id):
+    if os.environ.get("SMS_OTP_MODE", "disabled").lower() != "demo":
+        return None, "Chưa cấu hình nhà cung cấp OTP SMS. Chế độ demo không gửi tin nhắn thật."
+    document=db.execute("SELECT status FROM contract_documents WHERE contract_id=?",(contract_id,)).fetchone()
+    identity=db.execute("SELECT consent_at FROM contract_identity_records WHERE contract_id=?",(contract_id,)).fetchone()
+    if not document or document["status"]!="Chờ khách ký" or not identity:
+        return None, "Hợp đồng chưa sẵn sàng để gửi OTP."
+    now=datetime.now();stamp=now.isoformat(timespec="seconds")
+    old=db.execute("SELECT issued_at,used_at FROM contract_signing_otps WHERE contract_id=?",(contract_id,)).fetchone()
+    if old and not old["used_at"] and old["issued_at"]>(now-timedelta(seconds=60)).isoformat(timespec="seconds"):
+        return None, "Vui lòng chờ 60 giây trước khi yêu cầu mã mới."
+    code=f"{secrets.randbelow(1_000_000):06d}";salt=secrets.token_hex(16)
+    digest=hashlib.pbkdf2_hmac("sha256",code.encode(),bytes.fromhex(salt),120_000).hex()
+    if old:
+        db.execute("UPDATE contract_signing_otps SET code_hash=?,salt=?,issued_at=?,expires_at=?,attempts=0,used_at=NULL WHERE contract_id=?",(digest,salt,stamp,(now+timedelta(minutes=5)).isoformat(timespec="seconds"),contract_id))
+    else:
+        db.execute("INSERT INTO contract_signing_otps(contract_id,code_hash,salt,issued_at,expires_at,attempts,used_at) VALUES(?,?,?,?,?,0,NULL)",(contract_id,digest,salt,stamp,(now+timedelta(minutes=5)).isoformat(timespec="seconds")))
+    return code,None
+
+
+def _consume_contract_otp(db, contract_id, value):
+    row=db.execute("SELECT * FROM contract_signing_otps WHERE contract_id=?",(contract_id,)).fetchone()
+    now=datetime.now();stamp=now.isoformat(timespec="seconds")
+    if not row or row["used_at"] or row["expires_at"]<stamp:
+        return "Mã OTP chưa được cấp, đã hết hạn hoặc đã sử dụng."
+    if int(row["attempts"] or 0)>=5:
+        return "Bạn đã nhập sai OTP quá số lần cho phép; hãy yêu cầu mã mới."
+    code=str(value or "").strip()
+    digest=hashlib.pbkdf2_hmac("sha256",code.encode(),bytes.fromhex(row["salt"]),120_000).hex() if len(code)==6 and code.isdigit() else ""
+    if not hmac.compare_digest(digest,row["code_hash"]):
+        db.execute("UPDATE contract_signing_otps SET attempts=attempts+1 WHERE contract_id=?",(contract_id,))
+        return "Mã OTP không đúng. Kiểm tra lại mã demo rồi thử lại."
+    db.execute("UPDATE contract_signing_otps SET used_at=? WHERE contract_id=? AND used_at IS NULL",(stamp,contract_id))
+    return None
+
+
+def _contract_audit(db, handler, contract_id, actor_id, action, details):
+    stamp=datetime.now().isoformat(timespec="seconds")
+    ip=str(handler.client_address[0] if handler.client_address else "")[:100]
+    agent=str(handler.headers.get("User-Agent",""))[:500]
+    db.execute("INSERT INTO contract_identity_audit(contract_id,actor_user_id,action,details_json,ip,user_agent,created_at) VALUES(?,?,?,?,?,?,?)",(contract_id,actor_id,action,json.dumps(details,ensure_ascii=False,separators=(",",":")),ip,agent,stamp))
+
+
 def _contract_document_json(value):
     result = dict(value)
     result["document_json"] = json.loads(result["document_json"])
@@ -178,6 +224,8 @@ def _lease_document(contract, room, agreement, admin_name):
     }
     tenant = {
         "name": contract["tenant"], "birth_date": contract["birth_date"],
+        "gender": str(agreement.get("tenant_gender", "")).strip(),
+        "nationality": str(agreement.get("tenant_nationality", "")).strip(),
         "address": required("tenant_address", "nơi thường trú của khách thuê"),
         "identity_number": required("tenant_id_number", "số CCCD khách thuê"),
         "identity_issue_date": required("tenant_id_issue_date", "ngày cấp CCCD khách thuê"),
@@ -278,11 +326,15 @@ def _notify(db, user_id, title, body):
 
 def _invoice_json(db, contract_id):
     rows = db.execute("SELECT i.*,c.room_id,c.tenant FROM invoices i JOIN contracts c ON c.id=i.contract_id WHERE i.contract_id=? ORDER BY i.month DESC", (contract_id,)).fetchall()
+    transfers=db.execute("SELECT from_room_id,to_room_id,transferred_at FROM workflow_room_transfers WHERE contract_id=? ORDER BY transferred_at,id",(contract_id,)).fetchall()
     output = []
     for inv in rows:
         lines = db.execute("SELECT name,qty,unit,rate,amount FROM lines WHERE invoice_id=? ORDER BY id", (inv["id"],)).fetchall()
+        room=transfers[0]["from_room_id"] if transfers else inv["room_id"]
+        for transfer in transfers:
+            if str(transfer["transferred_at"])[:7]<=str(inv["month"]): room=transfer["to_room_id"]
         output.append({"id": inv["id"], "month": inv["month"], "due": inv["due"], "status": inv["status"],
-                       "room": inv["room_id"], "total": sum(x["amount"] or 0 for x in lines),
+                       "room": room, "total": sum(x["amount"] or 0 for x in lines),
                        "lines": [dict(x) for x in lines], "email_sent": bool(inv["email_sent"]),
                        "meter_status": {r["utility"]: r["status"] for r in db.execute("SELECT utility,status FROM meter_readings WHERE contract_id=? AND month=?", (contract_id, inv["month"])).fetchall()} })
     return output
@@ -415,6 +467,21 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urlparse(self.path).path
+        query = parse_qs(urlparse(self.path).query)
+        if path == "/api/contract/invite":
+            raw = str((query.get("token") or [""])[0])
+            if len(raw) < 40:
+                _json(self, 400, {"error": "Liên kết ký không hợp lệ."}); return
+            with connect() as db:
+                invite=db.execute("SELECT * FROM contract_signing_invites WHERE token_hash=?",(hashlib.sha256(raw.encode()).hexdigest(),)).fetchone()
+                if not invite or invite["used_at"] or invite["expires_at"] < datetime.now().isoformat(timespec="seconds"):
+                    _json(self, 410, {"error": "Liên kết đã hết hạn hoặc đã được sử dụng. Hãy liên hệ chủ trọ để gửi liên kết mới."}); return
+                doc=db.execute("SELECT * FROM contract_documents WHERE contract_id=?",(invite["contract_id"],)).fetchone()
+                if not doc or doc["status"]!="Chờ khách ký" or not hmac.compare_digest(doc["document_hash"],invite["document_hash"]):
+                    _json(self, 409, {"error": "Hợp đồng đã thay đổi hoặc không còn chờ ký."}); return
+                if not hmac.compare_digest(hashlib.sha256(doc["document_json"].encode()).hexdigest(),doc["document_hash"]):
+                    _json(self, 409, {"error": "Không xác minh được nội dung hợp đồng."}); return
+                _json(self,payload={"contract_id":doc["contract_id"],"document_json":json.loads(doc["document_json"]),"document_hash":doc["document_hash"],"status":doc["status"],"landlord_signature":base64.b64encode(doc["landlord_signature"]).decode() if doc["landlord_signature"] else None,"landlord_signed_at":doc["landlord_signed_at"]}); return
         if path == "/api/setup-status":
             with connect() as db:
                 configured = db.execute("SELECT 1 FROM users WHERE role='admin' AND active=1").fetchone() is not None
@@ -479,9 +546,30 @@ class Handler(BaseHTTPRequestHandler):
                 if user["role"] != "tenant" or not user["contract_id"]:
                     _json(self, 403, {"error": "Chức năng này chỉ dành cho khách thuê."}); return
                 document = db.execute("SELECT * FROM contract_documents WHERE contract_id=?", (user["contract_id"],)).fetchone()
-                if not document:
-                    _json(self, payload={"document": None}); return
-                _json(self, payload={"document": _contract_document_json(document)}); return
+                renewal=db.execute("SELECT * FROM workflow_renewals WHERE contract_id=? ORDER BY created_at DESC",(user["contract_id"],)).fetchall()
+                renewal_items=[]
+                for item in renewal:
+                    saved=dict(item); saved["document_json"]=json.loads(saved["document_json"])
+                    saved["landlord_signature"]=base64.b64encode(saved["landlord_signature"]).decode() if saved["landlord_signature"] else None
+                    saved["tenant_signature"]=base64.b64encode(saved["tenant_signature"]).decode() if saved["tenant_signature"] else None
+                    renewal_items.append(saved)
+                _json(self, payload={"document":_contract_document_json(document) if document else None,"renewals":renewal_items}); return
+            if path == "/api/contract/pdf":
+                if user["role"]!="tenant" or not user["contract_id"]: _json(self,403,{"error":"Chức năng này chỉ dành cho khách thuê."}); return
+                row=db.execute("SELECT p.pdf_data,p.pdf_hash,c.status FROM contract_final_pdfs p JOIN contracts c ON c.id=p.contract_id WHERE p.contract_id=?",(user["contract_id"],)).fetchone()
+                if not row or row["status"]!="Đã ký": _json(self,404,{"error":"Chưa có PDF hợp đồng đã ký."}); return
+                raw=bytes(row["pdf_data"])
+                if not hmac.compare_digest(hashlib.sha256(raw).hexdigest(),row["pdf_hash"]): _json(self,409,{"error":"Không xác minh được bản PDF đã lưu."}); return
+                filename="".join(c for c in str(user["contract_id"]) if c.isalnum() or c in "-_")[:80] or "contract"
+                self.send_response(200);self.send_header("Content-Type","application/pdf");self.send_header("Content-Disposition",f"attachment; filename=contract-{filename}.pdf");self.send_header("Content-Length",str(len(raw)));self.send_header("Cache-Control","no-store");self.end_headers();self.wfile.write(raw);return
+            if user["role"]=="admin" and path=="/api/admin/contract-pdf":
+                contract_id=parse_qs(urlparse(self.path).query).get("contract",[""])[0]
+                row=db.execute("SELECT pdf_data,pdf_hash FROM contract_final_pdfs WHERE contract_id=?",(contract_id,)).fetchone()
+                if not row: _json(self,404,{"error":"Hợp đồng chưa có PDF được lưu."});return
+                raw=bytes(row["pdf_data"])
+                if not hmac.compare_digest(hashlib.sha256(raw).hexdigest(),row["pdf_hash"]): _json(self,409,{"error":"Không xác minh được bản PDF đã lưu."});return
+                filename="".join(c for c in str(contract_id) if c.isalnum() or c in "-_")[:80] or "contract"
+                self.send_response(200);self.send_header("Content-Type","application/pdf");self.send_header("Content-Disposition",f"attachment; filename=contract-{filename}.pdf");self.send_header("Content-Length",str(len(raw)));self.send_header("Cache-Control","no-store");self.end_headers();self.wfile.write(raw);return
             if user["role"] == "admin" and path == "/api/admin/contract-document":
                 contract_id = parse_qs(urlparse(self.path).query).get("contract", [""])[0]
                 document = db.execute("SELECT * FROM contract_documents WHERE contract_id=?", (contract_id,)).fetchone()
@@ -492,7 +580,18 @@ class Handler(BaseHTTPRequestHandler):
                 buildings = db.execute("SELECT building,COUNT(*) AS rooms,SUM(CASE WHEN status=N'Trống' THEN 1 ELSE 0 END) AS vacant FROM rooms GROUP BY building ORDER BY building").fetchall()
                 rooms = db.execute("SELECT r.id,r.building,r.floor,r.size,r.rent,r.status,r.note,r.electric_rate,r.water_rate,r.internet_fee,r.service_fee,r.parking_fee,c.tenant,c.phone FROM rooms r LEFT JOIN contracts c ON c.room_id=r.id AND c.status IN (N'Đang thuê',N'Chờ bàn giao',N'Chờ ký chủ trọ',N'Chờ khách ký',N'Chờ chủ trọ xác nhận') ORDER BY r.building,r.id").fetchall()
                 contracts = db.execute("SELECT c.id,c.tenant,c.phone,c.email,c.room_id,c.start_date,c.end_date,c.rent,c.deposit,c.due_day,c.status,c.birth_date,c.id_image_mime,CASE WHEN c.id_image IS NULL THEN 0 ELSE 1 END AS has_id,cd.status AS electronic_status,CASE WHEN cd.status=N'Đã ký' AND cd.landlord_signature IS NOT NULL AND cd.tenant_signature IS NOT NULL THEN 1 ELSE 0 END AS electronic_signed FROM contracts c LEFT JOIN contract_documents cd ON cd.contract_id=c.id ORDER BY c.start_date DESC").fetchall()
-                invoices = db.execute("SELECT i.id,i.month,i.due,i.status,c.room_id,c.tenant,COALESCE(SUM(l.amount),0) AS total FROM invoices i JOIN contracts c ON c.id=i.contract_id LEFT JOIN lines l ON l.invoice_id=i.id GROUP BY i.id,i.month,i.due,i.status,c.room_id,c.tenant ORDER BY i.month DESC,i.due DESC").fetchall()
+                invoices = db.execute("SELECT i.id,i.contract_id,i.month,i.due,i.status,c.room_id,c.tenant,COALESCE(SUM(l.amount),0) AS total FROM invoices i JOIN contracts c ON c.id=i.contract_id LEFT JOIN lines l ON l.invoice_id=i.id GROUP BY i.id,i.contract_id,i.month,i.due,i.status,c.room_id,c.tenant ORDER BY i.month DESC,i.due DESC").fetchall()
+                invoice_items=[dict(row) for row in invoices]
+                transfer_rows=db.execute("SELECT contract_id,from_room_id,to_room_id,transferred_at FROM workflow_room_transfers ORDER BY transferred_at,id").fetchall()
+                transfers_by_contract={}
+                for transfer in transfer_rows: transfers_by_contract.setdefault(str(transfer["contract_id"]),[]).append(transfer)
+                for invoice in invoice_items:
+                    history=transfers_by_contract.get(str(invoice["contract_id"]),[])
+                    if history:
+                        room_at=history[0]["from_room_id"]
+                        for transfer in history:
+                            if str(transfer["transferred_at"])[:7]<=str(invoice["month"]): room_at=transfer["to_room_id"]
+                        invoice["room_id"]=room_at
                 readings = db.execute("SELECT m.id,m.contract_id,m.month,m.utility,m.reading,m.previous_reading,m.usage,m.status,m.created_at,c.room_id,c.tenant FROM meter_readings m JOIN contracts c ON c.id=m.contract_id ORDER BY m.month DESC,m.id DESC").fetchall()
                 reading_items=[dict(r) for r in readings]
                 for item in reading_items:
@@ -508,7 +607,7 @@ class Handler(BaseHTTPRequestHandler):
                 payments = db.execute("SELECT TOP 100 id,date,tenant,room,description,amount,note FROM payments ORDER BY date DESC,id DESC").fetchall()
                 leads = db.execute("SELECT id,name,phone,email,room_id,contact_date,status,source,note FROM leads ORDER BY contact_date DESC,id DESC").fetchall()
                 stats = {"rooms":len(rooms),"vacant":sum(1 for r in rooms if r["status"]=="Trống"),"occupied":sum(1 for r in rooms if r["status"]=="Đang thuê"),"tenants":sum(1 for c in contracts if c["status"]=="Đang thuê"),"unpaid":sum(1 for i in invoices if i["status"]!="Đã thanh toán"),"unpaid_total":sum(float(i["total"] or 0) for i in invoices if i["status"]!="Đã thanh toán")}
-                _json(self, payload={"buildings":[dict(r) for r in buildings],"rooms":[dict(r) for r in rooms],"contracts":[dict(r) for r in contracts],"invoices":[dict(r) for r in invoices],"readings":reading_items,"payments":[dict(r) for r in payments],"leads":[dict(r) for r in leads],"stats":stats,"landlord_profile":_read_landlord_profile(db)}); return
+                _json(self, payload={"buildings":[dict(r) for r in buildings],"rooms":[dict(r) for r in rooms],"contracts":[dict(r) for r in contracts],"invoices":invoice_items,"readings":reading_items,"payments":[dict(r) for r in payments],"leads":[dict(r) for r in leads],"stats":stats,"landlord_profile":_read_landlord_profile(db)}); return
             if user["role"] == "admin" and path == "/api/admin/workflow":
                 deposits=db.execute("SELECT d.*,r.status AS room_status FROM workflow_deposits d JOIN rooms r ON r.id=d.room_id ORDER BY d.id DESC").fetchall()
                 assets=db.execute("SELECT a.*,r.building FROM workflow_assets a JOIN rooms r ON r.id=a.room_id ORDER BY r.building,a.room_id,a.name").fetchall()
@@ -531,7 +630,15 @@ class Handler(BaseHTTPRequestHandler):
                 close_readings=db.execute("SELECT r.*,c.room_id,c.tenant FROM workflow_close_readings r JOIN contracts c ON c.id=r.contract_id ORDER BY r.month DESC,r.contract_id,r.utility").fetchall()
                 moveouts=db.execute("SELECT m.*,c.room_id,c.tenant FROM workflow_moveouts m JOIN contracts c ON c.id=m.contract_id ORDER BY m.planned_date DESC,m.id DESC").fetchall()
                 liquidations=db.execute("SELECT l.*,c.room_id,c.tenant FROM workflow_liquidations l JOIN contracts c ON c.id=l.contract_id ORDER BY l.closed_at DESC").fetchall()
-                _json(self,payload={"deposits":[dict(x) for x in deposits],"assets":[dict(x) for x in assets],"handovers":handover_items,"services":[dict(x) for x in services],"close_readings":[dict(x) for x in close_readings],"moveouts":[dict(x) for x in moveouts],"liquidations":[dict(x) for x in liquidations]}); return
+                transfers=db.execute("SELECT t.*,c.tenant FROM workflow_room_transfers t JOIN contracts c ON c.id=t.contract_id ORDER BY t.transferred_at DESC,t.id DESC").fetchall()
+                renewal_rows=db.execute("SELECT * FROM workflow_renewals ORDER BY created_at DESC").fetchall()
+                renewals=[]
+                for row in renewal_rows:
+                    item=dict(row);item["document_json"]=json.loads(item["document_json"])
+                    item["landlord_signature"]=base64.b64encode(item["landlord_signature"]).decode() if item["landlord_signature"] else None
+                    item["tenant_signature"]=base64.b64encode(item["tenant_signature"]).decode() if item["tenant_signature"] else None
+                    renewals.append(item)
+                _json(self,payload={"deposits":[dict(x) for x in deposits],"assets":[dict(x) for x in assets],"handovers":handover_items,"services":[dict(x) for x in services],"close_readings":[dict(x) for x in close_readings],"moveouts":[dict(x) for x in moveouts],"liquidations":[dict(x) for x in liquidations],"transfers":[dict(x) for x in transfers],"renewals":renewals}); return
             if user["role"] == "admin" and path == "/api/admin/invoice-details":
                 invoice_id = parse_qs(urlparse(self.path).query).get("id", [""])[0]
                 invoice = db.execute("SELECT i.id,i.month,i.due,i.status,c.room_id,c.tenant FROM invoices i JOIN contracts c ON c.id=i.contract_id WHERE i.id=?", (invoice_id,)).fetchone()
@@ -547,9 +654,13 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_response(200); self.send_header("Content-Type",mime); self.send_header("Content-Length",str(len(raw))); self.send_header("Cache-Control","no-store"); self.end_headers(); self.wfile.write(raw); return
             if user["role"] == "admin" and path == "/api/admin/id-image":
                 contract_id=parse_qs(urlparse(self.path).query).get("contract",[""])[0]
-                row=db.execute("SELECT id_image,id_image_mime FROM contracts WHERE id=?",(contract_id,)).fetchone()
-                if not row or not row["id_image"]: self.send_error(404); return
-                raw=bytes(row["id_image"]); mime=row["id_image_mime"] or "image/jpeg"
+                side=parse_qs(urlparse(self.path).query).get("side",["front"])[0]
+                if side=="back": row=db.execute("SELECT back_image,back_image_mime FROM contract_identity_records WHERE contract_id=?",(contract_id,)).fetchone()
+                else: row=db.execute("SELECT id_image,id_image_mime FROM contracts WHERE id=?",(contract_id,)).fetchone()
+                image=row["back_image"] if side=="back" and row else row["id_image"] if row else None
+                mime=row["back_image_mime"] if side=="back" and row else row["id_image_mime"] if row else None
+                if not image: self.send_error(404); return
+                raw=bytes(image); mime=mime or "image/jpeg"
                 self.send_response(200); self.send_header("Content-Type",mime); self.send_header("Content-Length",str(len(raw))); self.send_header("Cache-Control","no-store"); self.end_headers(); self.wfile.write(raw); return
             if user["role"] == "admin" and path == "/api/admin/meter-image":
                 reading_id=parse_qs(urlparse(self.path).query).get("id",[""])[0]
@@ -571,6 +682,44 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlparse(self.path).path
+        if path == "/api/contract/invite/otp":
+            try: data=_body(self)
+            except (ValueError,json.JSONDecodeError): _json(self,400,{"error":"Dữ liệu gửi lên không hợp lệ."}); return
+            raw=str(data.get("token","")); token_hash=hashlib.sha256(raw.encode()).hexdigest()
+            with connect() as db:
+                invite=db.execute("SELECT * FROM contract_signing_invites WHERE token_hash=?",(token_hash,)).fetchone()
+                if not invite or invite["used_at"] or invite["expires_at"]<datetime.now().isoformat(timespec="seconds"):
+                    _json(self,410,{"error":"Liên kết mời ký đã hết hạn hoặc đã dùng."}); return
+                code,error=_issue_demo_contract_otp(db,invite["contract_id"])
+                if error: _json(self,409,{"error":error}); return
+                stamp=datetime.now().isoformat(timespec="seconds")
+                details=json.dumps({"mode":"demo","expires_in_seconds":300},separators=(",",":"))
+                db.execute("INSERT INTO contract_identity_audit(contract_id,actor_user_id,action,details_json,ip,user_agent,created_at) VALUES(?,NULL,?,?,?,?,?)",(invite["contract_id"],"otp_demo_issued",details,str(self.client_address[0] if self.client_address else "")[:100],str(self.headers.get("User-Agent",""))[:500],stamp))
+                _json(self,payload={"mode":"demo","demo_code":code,"expires_in_seconds":300,"message":"OTP demo hiển thị tại trang này; chưa gửi SMS thật."}); return
+        if path == "/api/contract/invite/sign":
+            try: data=_body(self)
+            except (ValueError,json.JSONDecodeError): _json(self,400,{"error":"Dữ liệu gửi lên không hợp lệ hoặc quá lớn."}); return
+            raw=str(data.get("token",""))
+            try: signature=_contract_signature(data)
+            except ValueError as exc: _json(self,400,{"error":str(exc)}); return
+            if not data.get("consent"): _json(self,400,{"error":"Bạn cần xác nhận đã đọc và đồng ý hợp đồng."}); return
+            with connect() as db:
+                token_hash=hashlib.sha256(raw.encode()).hexdigest(); invite=db.execute("SELECT * FROM contract_signing_invites WHERE token_hash=?",(token_hash,)).fetchone()
+                if not invite or invite["used_at"] or invite["expires_at"] < datetime.now().isoformat(timespec="seconds"):
+                    _json(self,410,{"error":"Liên kết đã hết hạn hoặc đã được sử dụng."}); return
+                doc=db.execute("SELECT * FROM contract_documents WHERE contract_id=?",(invite["contract_id"],)).fetchone()
+                if not doc or doc["status"]!="Chờ khách ký" or not hmac.compare_digest(doc["document_hash"],invite["document_hash"]) or not hmac.compare_digest(hashlib.sha256(doc["document_json"].encode()).hexdigest(),doc["document_hash"]):
+                    _json(self,409,{"error":"Hợp đồng đã thay đổi hoặc không còn chờ ký."}); return
+                otp_error=_consume_contract_otp(db,invite["contract_id"],data.get("otp"))
+                if otp_error: _json(self,400,{"error":otp_error}); return
+                stamp=datetime.now().isoformat(timespec="seconds")
+                claimed=db.execute("UPDATE contract_signing_invites SET used_at=? WHERE token_hash=? AND used_at IS NULL",(stamp,token_hash))
+                if getattr(claimed,"rowcount",1)!=1: _json(self,410,{"error":"Liên kết đã được sử dụng."}); return
+                db.execute("UPDATE contract_documents SET tenant_signature=?,tenant_signed_at=?,tenant_consent=?,status=?,updated_at=? WHERE contract_id=? AND status=?",(signature,stamp,"Khách thuê xác nhận đã đọc và đồng ý nội dung hợp đồng điện tử qua liên kết email.","Chờ chủ trọ xác nhận",stamp,invite["contract_id"],"Chờ khách ký"))
+                db.execute("UPDATE contracts SET status=N'Chờ chủ trọ xác nhận' WHERE id=?",(invite["contract_id"],))
+                _contract_audit(db,self,invite["contract_id"],None,"tenant_contract_signed",{"method":"email_link","otp_mode":"demo"})
+                for admin in db.execute("SELECT id FROM users WHERE role='admin' AND active=1").fetchall(): _notify(db,admin["id"],"Hợp đồng chờ chủ trọ xác nhận",f"Khách thuê đã ký hợp đồng {invite['contract_id']} qua liên kết email.")
+                _json(self,payload={"ok":True,"status":"Chờ chủ trọ xác nhận","signed_at":stamp}); return
         try:
             data = _body(self)
         except (ValueError, json.JSONDecodeError):
@@ -607,6 +756,40 @@ class Handler(BaseHTTPRequestHandler):
             user = _user(db, self)
             if not user:
                 _json(self, 401, {"error": "Vui lòng đăng nhập lại."}); return
+            if path == "/api/tenant/renewal-otp":
+                if user["role"]!="tenant" or not user["contract_id"]: _json(self,403,{"error":"Chức năng này chỉ dành cho khách thuê."}); return
+                renewal=db.execute("SELECT id FROM workflow_renewals WHERE contract_id=? AND status=N'Chờ khách ký' ORDER BY created_at DESC",(user["contract_id"],)).fetchone()
+                if not renewal: _json(self,409,{"error":"Không có đề nghị gia hạn đang chờ ký."}); return
+                if os.environ.get("SMS_OTP_MODE","disabled").lower()!="demo": _json(self,503,{"error":"Chưa cấu hình nhà cung cấp OTP. Bản demo chưa gửi SMS thật."}); return
+                now=datetime.now();stamp=now.isoformat(timespec="seconds");old=db.execute("SELECT issued_at,used_at FROM contract_signing_otps WHERE contract_id=?",(renewal["id"],)).fetchone()
+                if old and not old["used_at"] and old["issued_at"]>(now-timedelta(seconds=60)).isoformat(timespec="seconds"): _json(self,429,{"error":"Vui lòng chờ 60 giây trước khi yêu cầu mã mới."}); return
+                code=f"{secrets.randbelow(1_000_000):06d}";salt=secrets.token_hex(16);digest=hashlib.pbkdf2_hmac("sha256",code.encode(),bytes.fromhex(salt),120_000).hex();expires=(now+timedelta(minutes=5)).isoformat(timespec="seconds")
+                if old: db.execute("UPDATE contract_signing_otps SET code_hash=?,salt=?,issued_at=?,expires_at=?,attempts=0,used_at=NULL WHERE contract_id=?",(digest,salt,stamp,expires,renewal["id"]))
+                else: db.execute("INSERT INTO contract_signing_otps(contract_id,code_hash,salt,issued_at,expires_at,attempts,used_at) VALUES(?,?,?,?,?,0,NULL)",(renewal["id"],digest,salt,stamp,expires))
+                db.execute("INSERT INTO contract_identity_audit(contract_id,actor_user_id,action,details_json,ip,user_agent,created_at) VALUES(?,?,?,?,?,?,?)",(user["contract_id"],user["id"],"renewal_otp_demo_issued",json.dumps({"renewal_id":renewal["id"],"mode":"demo"}),str(self.client_address[0] if self.client_address else "")[:100],str(self.headers.get("User-Agent",""))[:500],stamp))
+                _json(self,payload={"mode":"demo","demo_code":code,"expires_in_seconds":300,"message":"OTP demo hiển thị tại đây; chưa gửi SMS thật."}); return
+            if path == "/api/tenant/renewal-sign":
+                if user["role"]!="tenant" or not user["contract_id"]: _json(self,403,{"error":"Chức năng này chỉ dành cho khách thuê."}); return
+                renewal_id=str(data.get("renewal_id",""));row=db.execute("SELECT * FROM workflow_renewals WHERE id=? AND contract_id=?",(renewal_id,user["contract_id"])).fetchone()
+                if not row or row["status"]!="Chờ khách ký": _json(self,409,{"error":"Đề nghị gia hạn không còn chờ chữ ký."}); return
+                if not hmac.compare_digest(hashlib.sha256(row["document_json"].encode()).hexdigest(),row["document_hash"]): _json(self,409,{"error":"Nội dung đề nghị đã thay đổi; chưa thể ký."}); return
+                try: signature=_contract_signature(data)
+                except ValueError as exc: _json(self,400,{"error":str(exc)}); return
+                otp_error=_consume_contract_otp(db,renewal_id,data.get("otp"))
+                if otp_error: _json(self,400,{"error":otp_error}); return
+                stamp=datetime.now().isoformat(timespec="seconds")
+                db.execute("UPDATE workflow_renewals SET tenant_signature=?,tenant_signed_at=?,status=N'Chờ chủ trọ xác nhận',updated_at=? WHERE id=? AND status=N'Chờ khách ký'",(signature,stamp,stamp,renewal_id))
+                _contract_audit(db,self,user["contract_id"],user["id"],"tenant_renewal_signed",{"renewal_id":renewal_id,"document_hash":row["document_hash"]})
+                for admin in db.execute("SELECT id FROM users WHERE role='admin' AND active=1").fetchall(): _notify(db,admin["id"],"Khách đã ký đề nghị gia hạn",f"Khách thuê đã ký đề nghị gia hạn {renewal_id}. Hãy kiểm tra và xác nhận.")
+                _json(self,payload={"ok":True,"status":"Chờ chủ trọ xác nhận"}); return
+            if path == "/api/contract/otp":
+                if user["role"]!="tenant" or not user["contract_id"]: _json(self,403,{"error":"Chức năng này chỉ dành cho khách thuê."}); return
+                code,error=_issue_demo_contract_otp(db,user["contract_id"])
+                if error: _json(self,409,{"error":error}); return
+                stamp=datetime.now().isoformat(timespec="seconds")
+                details=json.dumps({"mode":"demo","expires_in_seconds":300},separators=(",",":"))
+                db.execute("INSERT INTO contract_identity_audit(contract_id,actor_user_id,action,details_json,ip,user_agent,created_at) VALUES(?,?,?,?,?,?,?)",(user["contract_id"],user["id"],"otp_demo_issued",details,str(self.client_address[0] if self.client_address else "")[:100],str(self.headers.get("User-Agent",""))[:500],stamp))
+                _json(self,payload={"mode":"demo","demo_code":code,"expires_in_seconds":300,"message":"OTP demo hiển thị tại trang này; chưa gửi SMS thật."}); return
             if path == "/api/contract/sign":
                 if user["role"] != "tenant" or not user["contract_id"]:
                     _json(self,403,{"error":"Chức năng này chỉ dành cho khách thuê."}); return
@@ -623,13 +806,56 @@ class Handler(BaseHTTPRequestHandler):
                 stamp=datetime.now().isoformat(timespec="seconds")
                 if not document["landlord_signature"]:
                     _json(self,409,{"error":"Hợp đồng chưa có chữ ký của chủ trọ."}); return
+                otp_error=_consume_contract_otp(db,user["contract_id"],data.get("otp"))
+                if otp_error: _json(self,400,{"error":otp_error}); return
                 db.execute("UPDATE contract_documents SET tenant_signature=?,tenant_signed_at=?,tenant_consent=?,status=?,updated_at=? WHERE contract_id=? AND status=?",
                            (signature,stamp,"Khách thuê xác nhận đã đọc và đồng ý nội dung hợp đồng điện tử.","Chờ chủ trọ xác nhận",stamp,user["contract_id"],"Chờ khách ký"))
                 db.execute("UPDATE contracts SET status=N'Chờ chủ trọ xác nhận' WHERE id=?",(user["contract_id"],))
+                _contract_audit(db,self,user["contract_id"],user["id"],"tenant_contract_signed",{"method":"tenant_portal","otp_mode":"demo"})
                 admins=db.execute("SELECT id FROM users WHERE role='admin' AND active=1").fetchall()
                 for admin in admins:
                     _notify(db,admin["id"],"Hợp đồng chờ chủ trọ xác nhận",f"Khách thuê đã ký hợp đồng {user['contract_id']}. Vui lòng mở hợp đồng để duyệt và xác nhận.")
                 _json(self,payload={"ok":True,"status":"Chờ chủ trọ xác nhận","signed_at":stamp}); return
+            if user["role"] == "admin" and path == "/api/admin/leads":
+                action=str(data.get("action","create")); name=str(data.get("name","" )).strip(); email_value=str(data.get("email","")).strip(); room_id=str(data.get("room_id","")).strip() or None; contact_date=str(data.get("contact_date","")).strip(); note=str(data.get("note","")).strip()
+                statuses=("Mới tiếp nhận","Đã liên hệ","Đã hẹn xem","Đã xem phòng","Chờ đặt cọc","Không thuê")
+                if action=="create":
+                    try: phone=_normalize_vietnam_phone(data.get("phone"))
+                    except ValueError as exc: _json(self,400,{"error":str(exc)}); return
+                    if not name: _json(self,400,{"error":"Cần nhập họ tên khách quan tâm."}); return
+                    if room_id and not db.execute("SELECT 1 FROM rooms WHERE id=?",(room_id,)).fetchone(): _json(self,400,{"error":"Phòng quan tâm không tồn tại."}); return
+                    if contact_date:
+                        try: datetime.strptime(contact_date,"%Y-%m-%dT%H:%M")
+                        except ValueError: _json(self,400,{"error":"Lịch hẹn không hợp lệ."}); return
+                    db.execute("INSERT INTO leads(name,phone,email,room_id,contact_date,status,source,note) VALUES(?,?,?,?,?,N'Mới tiếp nhận',N'Khách hỏi thuê',?)",(name,phone,email_value,room_id,contact_date,note))
+                    _json(self,payload={"ok":True}); return
+                try: lead_id=int(data.get("id",0))
+                except (TypeError,ValueError): _json(self,400,{"error":"Hồ sơ khách không hợp lệ."}); return
+                if action=="incident_status":
+                    status=str(data.get("status",""));allowed=("Mới","Đang xử lý","Chờ khách xác nhận","Đã xử lý")
+                    if status not in allowed or not db.execute("SELECT 1 FROM leads WHERE id=? AND source=N'Báo cáo sự cố'",(lead_id,)).fetchone(): _json(self,400,{"error":"Báo cáo sự cố hoặc trạng thái không hợp lệ."}); return
+                    db.execute("UPDATE leads SET status=? WHERE id=?",(status,lead_id));_json(self,payload={"ok":True});return
+                if action in ("status","assign_room","update"):
+                    lead=db.execute("SELECT id FROM leads WHERE id=? AND (source IS NULL OR source<>N'Báo cáo sự cố')",(lead_id,)).fetchone()
+                    if not lead: _json(self,404,{"error":"Không tìm thấy khách hỏi thuê."}); return
+                    if action=="status":
+                        status=str(data.get("status",""))
+                        if status not in statuses: _json(self,400,{"error":"Trạng thái khách không hợp lệ."}); return
+                        db.execute("UPDATE leads SET status=? WHERE id=?",(status,lead_id))
+                    elif action=="assign_room":
+                        room_id=str(data.get("room_id","")).strip()
+                        room=db.execute("SELECT status FROM rooms WHERE id=?",(room_id,)).fetchone() if room_id else None
+                        current=db.execute("SELECT room_id FROM leads WHERE id=?",(lead_id,)).fetchone()
+                        if room_id and (not room or (room["status"]!="Trống" and str(current["room_id"] or "")!=room_id)): _json(self,400,{"error":"Chỉ gán phòng đang trống cho khách quan tâm."}); return
+                        db.execute("UPDATE leads SET room_id=? WHERE id=?",(room_id or None,lead_id))
+                    else:
+                        contact_date=str(data.get("contact_date","")).strip();note=str(data.get("note","")).strip()
+                        if contact_date:
+                            try: datetime.strptime(contact_date,"%Y-%m-%dT%H:%M")
+                            except ValueError: _json(self,400,{"error":"Lịch hẹn không hợp lệ."}); return
+                        db.execute("UPDATE leads SET contact_date=?,note=? WHERE id=?",(contact_date,note,lead_id))
+                    _json(self,payload={"ok":True}); return
+                _json(self,400,{"error":"Thao tác khách quan tâm không được hỗ trợ."}); return
             if user["role"] == "admin" and path.startswith("/api/admin/workflow/"):
                 now=datetime.now().date()
                 stamp=datetime.now().isoformat(timespec="minutes")
@@ -642,15 +868,23 @@ class Handler(BaseHTTPRequestHandler):
                     except (TypeError,ValueError) as exc: _json(self,400,{"error":str(exc) or "Nhập phòng, người đặt, số điện thoại, ngày dự kiến và tiền cọc hợp lệ."}); return
                     room=db.execute("SELECT status FROM rooms WHERE id=?",(room_id,)).fetchone()
                     if not room or room["status"]!="Trống": _json(self,409,{"error":"Chỉ nhận cọc cho phòng đang trống."}); return
+                    lead_id=data.get("lead_id")
+                    if lead_id:
+                        lead=db.execute("SELECT id,name,phone,room_id,status,source FROM leads WHERE id=?",(int(lead_id),)).fetchone()
+                        if not lead or lead["source"]=="Báo cáo sự cố" or lead["status"] in ("Đã chốt","Không thuê") or (lead["room_id"] and str(lead["room_id"])!=room_id):
+                            _json(self,409,{"error":"Hồ sơ khách không còn phù hợp với phòng đang đặt cọc."}); return
+                        if name!=lead["name"] or phone!=lead["phone"]: _json(self,400,{"error":"Tên và số điện thoại đặt cọc phải khớp hồ sơ khách quan tâm."}); return
                     db.execute("INSERT INTO workflow_deposits(room_id,tenant_name,phone,expected_move_in,amount,received_at,status) VALUES(?,?,?,?,?,?,N'Đang giữ')",(room_id,name,phone,planned,amount,stamp))
+                    if lead_id: db.execute("UPDATE leads SET room_id=?,status=N'Đã đặt cọc' WHERE id=?",(room_id,int(lead_id)))
                     db.execute("INSERT INTO payments(date,tenant,room,description,amount,note) VALUES(?,?,?,?,?,N'Tiền đặt cọc giữ phòng')",(stamp,name,room_id,"Nhận cọc giữ phòng",amount))
                     db.execute("UPDATE rooms SET status=N'Đã đặt cọc' WHERE id=?",(room_id,))
                     _json(self,payload={"ok":True}); return
                 if path == "/api/admin/workflow/deposit-cancel":
-                    deposit_id=int(data.get("deposit_id",0)); row=db.execute("SELECT room_id,status,amount,tenant_name FROM workflow_deposits WHERE id=?",(deposit_id,)).fetchone()
+                    deposit_id=int(data.get("deposit_id",0)); row=db.execute("SELECT room_id,status,amount,tenant_name,phone FROM workflow_deposits WHERE id=?",(deposit_id,)).fetchone()
                     if not row or row["status"]!="Đang giữ": _json(self,409,{"error":"Phiếu cọc không còn ở trạng thái đang giữ."}); return
                     db.execute("UPDATE workflow_deposits SET status=N'Đã hủy' WHERE id=?",(deposit_id,))
-                    db.execute("INSERT INTO payments(date,tenant,room,description,amount,note) VALUES(?,?,?,?,?,N'Hoàn cọc phiếu đã hủy')",(datetime.now().isoformat(timespec="minutes"),row["tenant_name"],row["room_id"],f"Hoàn cọc phiếu {deposit_id}",row["amount"]))
+                    db.execute("INSERT INTO payments(date,tenant,room,description,amount,note) VALUES(?,?,?,?,?,N'Hoàn cọc phiếu đã hủy')",(datetime.now().isoformat(timespec="minutes"),row["tenant_name"],row["room_id"],f"Hoàn cọc phiếu {deposit_id}",-float(row["amount"] or 0)))
+                    db.execute("UPDATE leads SET status=N'Chờ đặt cọc' WHERE room_id=? AND phone=? AND status=N'Đã đặt cọc'",(row["room_id"],row["phone"]))
                     if not db.execute("SELECT 1 FROM workflow_deposits WHERE room_id=? AND status=N'Đang giữ'",(row["room_id"],)).fetchone(): db.execute("UPDATE rooms SET status=N'Trống' WHERE id=?",(row["room_id"],))
                     _json(self,payload={"ok":True}); return
                 if path == "/api/admin/workflow/assets":
@@ -907,13 +1141,70 @@ class Handler(BaseHTTPRequestHandler):
                 try: db.execute("INSERT INTO workflow_moveouts(contract_id,reported_at,planned_date,note) VALUES(?,?,?,N'Yêu cầu tạo từ màn hình hợp đồng')",(contract_id,datetime.now().date().isoformat(),planned))
                 except Exception: _json(self,409,{"error":"Hợp đồng đã có yêu cầu trả phòng đang chờ."}); return
                 _json(self,payload={"ok":True,"status":"Chờ đến ngày"}); return
+            if user["role"]=="admin" and path=="/api/admin/renewals":
+                action=str(data.get("action","create"));stamp=datetime.now().isoformat(timespec="seconds")
+                if action=="create":
+                    contract_id=str(data.get("contract","")).strip();contract=db.execute("SELECT * FROM contracts WHERE id=? AND status=N'Đang thuê'",(contract_id,)).fetchone()
+                    if not contract: _json(self,409,{"error":"Chỉ gia hạn hợp đồng đang thuê."}); return
+                    try:
+                        new_end=str(data.get("new_end_date",""));datetime.strptime(new_end,"%Y-%m-%d");old_end=str(contract["end_date"] or "");datetime.strptime(old_end,"%Y-%m-%d")
+                        rent=float(data.get("rent"));deposit=float(data.get("deposit"));due=int(data.get("due_day"))
+                        if new_end<=old_end or rent<0 or deposit<0 or due<1 or due>28: raise ValueError()
+                    except (TypeError,ValueError): _json(self,400,{"error":"Ngày kết thúc mới phải sau ngày cũ; tiền thuê/cọc không âm và ngày đóng tiền từ 1 đến 28."}); return
+                    pending=db.execute("SELECT 1 FROM workflow_renewals WHERE contract_id=? AND status IN (N'Chờ khách ký',N'Chờ chủ trọ xác nhận')",(contract_id,)).fetchone()
+                    if pending: _json(self,409,{"error":"Hợp đồng đã có đề nghị gia hạn đang xử lý."}); return
+                    try: landlord_signature=_contract_signature(data)
+                    except ValueError as exc: _json(self,400,{"error":exc}); return
+                    renewal_id=f"RN-{hashlib.sha256(contract_id.encode()).hexdigest()[:8]}-{datetime.now().strftime('%Y%m%d%H%M%S')}"
+                    document={"title":"PHỤ LỤC GIA HẠN HỢP ĐỒNG THUÊ PHÒNG","renewal_id":renewal_id,"contract_id":contract_id,"tenant":contract["tenant"],"room_id":contract["room_id"],"old_end_date":old_end,"new_end_date":new_end,"rent":rent,"deposit":deposit,"due_day":due,"created_at":stamp,"landlord_name":user["display_name"]}
+                    serialized=json.dumps(document,ensure_ascii=False,sort_keys=True,separators=(",",":"));digest=hashlib.sha256(serialized.encode()).hexdigest()
+                    db.execute("INSERT INTO workflow_renewals(id,contract_id,old_end_date,new_end_date,rent,deposit,due_day,document_json,document_hash,status,landlord_signature,landlord_signed_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,N'Chờ khách ký',?,?,?,?)",(renewal_id,contract_id,old_end,new_end,rent,deposit,due,serialized,digest,landlord_signature,stamp,stamp,stamp))
+                    _contract_audit(db,self,contract_id,user["id"],"renewal_proposed",{"renewal_id":renewal_id,"document_hash":digest})
+                    tenant=db.execute("SELECT id FROM users WHERE contract_id=? AND active=1",(contract_id,)).fetchone()
+                    if tenant: _notify(db,tenant["id"],"Đề nghị gia hạn hợp đồng",f"Chủ trọ đã gửi phụ lục gia hạn {renewal_id}. Hãy xem và ký trong mục Hợp đồng.")
+                    _json(self,payload={"ok":True,"renewal_id":renewal_id,"status":"Chờ khách ký"}); return
+                renewal_id=str(data.get("renewal_id",""));row=db.execute("SELECT * FROM workflow_renewals WHERE id=?",(renewal_id,)).fetchone()
+                if action=="cancel":
+                    if not row or row["status"] not in ("Chờ khách ký","Chờ chủ trọ xác nhận"): _json(self,409,{"error":"Đề nghị gia hạn không thể hủy ở trạng thái hiện tại."}); return
+                    db.execute("UPDATE workflow_renewals SET status=N'Đã hủy',updated_at=? WHERE id=?",(stamp,renewal_id));_contract_audit(db,self,row["contract_id"],user["id"],"renewal_cancelled",{"renewal_id":renewal_id});_json(self,payload={"ok":True});return
+                if action=="confirm":
+                    if not row or row["status"]!="Chờ chủ trọ xác nhận" or not row["tenant_signature"]: _json(self,409,{"error":"Đề nghị chưa có chữ ký khách thuê."}); return
+                    if not hmac.compare_digest(hashlib.sha256(row["document_json"].encode()).hexdigest(),row["document_hash"]): _json(self,409,{"error":"Không xác minh được nội dung phụ lục."}); return
+                    active=db.execute("SELECT end_date FROM contracts WHERE id=? AND status=N'Đang thuê'",(row["contract_id"],)).fetchone()
+                    if not active or str(active["end_date"] or "")!=str(row["old_end_date"]): _json(self,409,{"error":"Hợp đồng đã thay đổi kể từ khi gửi đề nghị gia hạn. Hãy tạo đề nghị mới."}); return
+                    db.execute("UPDATE contracts SET end_date=?,rent=?,deposit=?,due_day=? WHERE id=? AND status=N'Đang thuê'",(row["new_end_date"],row["rent"],row["deposit"],row["due_day"],row["contract_id"]))
+                    db.execute("UPDATE workflow_renewals SET status=N'Đã gia hạn',updated_at=? WHERE id=?",(stamp,renewal_id));_contract_audit(db,self,row["contract_id"],user["id"],"renewal_confirmed",{"renewal_id":renewal_id,"document_hash":row["document_hash"]})
+                    tenant=db.execute("SELECT id FROM users WHERE contract_id=? AND active=1",(row["contract_id"],)).fetchone()
+                    if tenant:_notify(db,tenant["id"],"Gia hạn hợp đồng đã hoàn tất",f"Phụ lục {renewal_id} đã được hai bên ký và chủ trọ xác nhận.")
+                    _json(self,payload={"ok":True,"status":"Đã gia hạn"});return
+                _json(self,400,{"error":"Thao tác gia hạn không hợp lệ."}); return
             if user["role"] == "admin" and path == "/api/admin/transfer":
-                contract_id=str(data.get("contract", "")); room_id=str(data.get("room_id", ""))
-                c=db.execute("SELECT room_id FROM contracts WHERE id=? AND status=N'Đang thuê'",(contract_id,)).fetchone()
-                room=db.execute("SELECT status,building,electric_rate,water_rate,internet_fee,service_fee,parking_fee FROM rooms WHERE id=?",(room_id,)).fetchone()
-                if not c or not room or room["status"]!="Trống": _json(self,409,{"error":"Hợp đồng không hoạt động hoặc phòng đích không trống."}); return
+                contract_id=str(data.get("contract", "")).strip(); room_id=str(data.get("room_id", "")).strip(); transfer_date=str(data.get("transferred_at", "")).strip(); note=str(data.get("note", "")).strip()
+                try:
+                    datetime.strptime(transfer_date,"%Y-%m-%d")
+                    old_electric=float(data.get("old_electric")); old_water=float(data.get("old_water")); new_electric=float(data.get("new_electric")); new_water=float(data.get("new_water"))
+                    if min(old_electric,old_water,new_electric,new_water)<0 or transfer_date[8:10]!="01": raise ValueError()
+                except (TypeError,ValueError): _json(self,400,{"error":"Nhập đủ chỉ số không âm. Ngày chuyển được chốt vào ngày đầu tháng để hóa đơn không bị chia sai kỳ."}); return
+                c=db.execute("SELECT room_id,tenant FROM contracts WHERE id=? AND status=N'Đang thuê'",(contract_id,)).fetchone()
+                room=db.execute("SELECT status FROM rooms WHERE id=?",(room_id,)).fetchone()
+                if not c or not room or room["status"]!="Trống" or room_id==str(c["room_id"]): _json(self,409,{"error":"Hợp đồng không hoạt động hoặc phòng đích không còn trống."}); return
+                pending=db.execute("SELECT 1 FROM workflow_moveouts WHERE contract_id=? AND status=N'Chờ đến ngày'",(contract_id,)).fetchone()
+                if pending: _json(self,409,{"error":"Không thể chuyển phòng khi đang có yêu cầu trả phòng chờ xử lý."}); return
+                unpaid=db.execute("SELECT i.id FROM invoices i WHERE i.contract_id=? AND i.status<>N'Đã thanh toán' AND i.status<>N'Đã hủy'",(contract_id,)).fetchone()
+                if unpaid: _json(self,409,{"error":"Hãy đối soát các hóa đơn còn nợ trước khi chuyển phòng."}); return
+                latest=db.execute("SELECT utility,reading FROM workflow_meter_baselines WHERE contract_id=?",(contract_id,)).fetchall()
+                baseline={str(x["utility"]):float(x["reading"] or 0) for x in latest}
+                for utility in ("Điện","Nước"):
+                    readings=db.execute("SELECT reading FROM meter_readings WHERE contract_id=? AND utility=? AND status=N'Đã duyệt' ORDER BY month DESC,id DESC",(contract_id,utility)).fetchall()
+                    if readings: baseline[utility]=max(baseline.get(utility,0),float(readings[0]["reading"] or 0))
+                if old_electric<baseline.get("Điện",0) or old_water<baseline.get("Nước",0): _json(self,400,{"error":"Chỉ số cuối phòng cũ không được thấp hơn chỉ số bàn giao hoặc chỉ số tháng gần nhất."}); return
+                stamp=datetime.now().isoformat(timespec="seconds")
+                db.execute("INSERT INTO workflow_room_transfers(contract_id,from_room_id,to_room_id,transferred_at,old_electric,old_water,new_electric,new_water,note,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",(contract_id,c["room_id"],room_id,transfer_date,old_electric,old_water,new_electric,new_water,note,stamp))
                 db.execute("UPDATE contracts SET room_id=? WHERE id=?",(room_id,contract_id))
                 db.execute("UPDATE rooms SET status=N'Trống' WHERE id=?",(c["room_id"],)); db.execute("UPDATE rooms SET status=N'Đang thuê' WHERE id=?",(room_id,))
+                for utility,reading in (("Điện",new_electric),("Nước",new_water)):
+                    if db.execute("SELECT 1 FROM workflow_meter_baselines WHERE contract_id=? AND utility=?",(contract_id,utility)).fetchone(): db.execute("UPDATE workflow_meter_baselines SET reading=?,recorded_at=? WHERE contract_id=? AND utility=?",(reading,stamp,contract_id,utility))
+                    else: db.execute("INSERT INTO workflow_meter_baselines(contract_id,utility,reading,recorded_at) VALUES(?,?,?,?)",(contract_id,utility,reading,stamp))
                 _json(self,payload={"ok":True}); return
             if user["role"] == "admin" and path == "/api/admin/adjustment":
                 invoice_id=str(data.get("invoice", "")); name=str(data.get("name", "Điều chỉnh")); reason=str(data.get("reason", "")).strip()
@@ -1136,9 +1427,83 @@ class Handler(BaseHTTPRequestHandler):
                            ("Đã ký",stamp,contract_id,"Chờ chủ trọ xác nhận"))
                 db.execute("UPDATE contracts SET status=N'Chờ bàn giao' WHERE id=?",(contract_id,))
                 db.execute("UPDATE rooms SET status=N'Chờ bàn giao' WHERE id=? AND status=N'Chờ ký hợp đồng'",(contract["room_id"],))
+                _contract_audit(db,self,contract_id,user["id"],"contract_finalized",{"status":"Đã ký"})
                 tenant=db.execute("SELECT id FROM users WHERE contract_id=? AND active=1",(contract_id,)).fetchone()
                 if tenant: _notify(db,tenant["id"],"Hợp đồng đã được xác nhận",f"Chủ trọ đã xác nhận hợp đồng {contract_id}. Bạn có thể mở lại mục Hợp đồng để xem bản đã hoàn tất.")
                 _json(self,payload={"ok":True,"status":"Đã ký","confirmed_at":stamp}); return
+            if user["role"]=="admin" and path=="/api/admin/contract-pdf":
+                contract_id=str(data.get("contract","")).strip();value=str(data.get("pdf",""))
+                host=self.headers.get("Host","").lower().split(":",1)[0]
+                secure=isinstance(self.connection,ssl.SSLSocket) or (os.environ.get("TRUSTED_HTTPS_PROXY")=="1" and self.headers.get("X-Forwarded-Proto","").lower()=="https")
+                if not secure and host not in ("localhost","127.0.0.1","::1") and os.environ.get("ALLOW_INSECURE_ID_UPLOAD")!="1":
+                    _json(self,400,{"error":"Tải PDF có CCCD chỉ được thực hiện qua HTTPS."});return
+                if not value.startswith("data:application/pdf;base64,"):
+                    _json(self,400,{"error":"Hãy chọn file PDF đã xuất từ màn hình in hợp đồng."});return
+                try:pdf=base64.b64decode(value.split(",",1)[1],validate=True)
+                except (ValueError,base64.binascii.Error):_json(self,400,{"error":"File PDF không hợp lệ."});return
+                if len(pdf)>12*1024*1024 or not pdf.startswith(b"%PDF-") or b"%%EOF" not in pdf[-2048:]:
+                    _json(self,400,{"error":"PDF phải hợp lệ và nhỏ hơn 12 MB."});return
+                document=db.execute("SELECT status,landlord_signature,tenant_signature FROM contract_documents WHERE contract_id=?",(contract_id,)).fetchone()
+                contract=db.execute("SELECT email,tenant FROM contracts WHERE id=?",(contract_id,)).fetchone()
+                if not document or not contract or document["status"]!="Đã ký" or not document["landlord_signature"] or not document["tenant_signature"]:
+                    _json(self,409,{"error":"Chỉ lưu bản PDF sau khi hai bên đã ký và chủ trọ xác nhận hợp đồng."});return
+                digest=hashlib.sha256(pdf).hexdigest();old=db.execute("SELECT pdf_hash FROM contract_final_pdfs WHERE contract_id=?",(contract_id,)).fetchone();stamp=datetime.now().isoformat(timespec="seconds")
+                if old and not hmac.compare_digest(old["pdf_hash"],digest):
+                    _json(self,409,{"error":"PDF đã lưu là bản bất biến. Nội dung khác cần tạo phiên bản hợp đồng mới."});return
+                if not old:
+                    db.execute("INSERT INTO contract_final_pdfs(contract_id,pdf_data,pdf_hash,created_at,created_by) VALUES(?,?,?,?,?)",(contract_id,pdf,digest,stamp,user["id"]))
+                    _contract_audit(db,self,contract_id,user["id"],"final_pdf_saved",{"sha256":digest,"bytes":len(pdf)})
+                cfg={k:(db.execute("SELECT value FROM settings WHERE [key]=?",(k,)).fetchone() or [""])[0] for k in ("host","port","user","password","sender","tls")}
+                recipients=list(dict.fromkeys(x for x in (str(contract["email"] or "").strip(),str(cfg["sender"] or "").strip()) if x and "@" in x));sent=[];mail_error=""
+                if cfg["host"] and cfg["sender"] and recipients:
+                    try:
+                        with smtplib.SMTP(cfg["host"],int(cfg["port"] or 587),timeout=25) as mail:
+                            mail.ehlo()
+                            if cfg["tls"]!="0":mail.starttls(context=ssl.create_default_context());mail.ehlo()
+                            if cfg["user"]:mail.login(cfg["user"],cfg["password"])
+                            for recipient in recipients:
+                                message=email.message.EmailMessage();message["Subject"]=f"Bản hợp đồng thuê phòng đã ký {contract_id}";message["From"]=cfg["sender"];message["To"]=recipient
+                                message.set_content(f"Chào {contract['tenant']},\n\nĐính kèm là bản PDF hợp đồng đã được hai bên ký và chủ trọ xác nhận. Mã SHA-256: {digest}\n")
+                                message.add_attachment(pdf,maintype="application",subtype="pdf",filename=f"hop-dong-{contract_id}.pdf");mail.send_message(message);sent.append(recipient)
+                    except Exception as exc:mail_error=str(exc)[:240]
+                else:mail_error="Chưa cấu hình SMTP hoặc thiếu email người nhận."
+                _json(self,payload={"ok":True,"saved":True,"sha256":digest,"emails_sent":sent,"email_error":mail_error});return
+            if user["role"] == "admin" and path == "/api/admin/contract-invite":
+                contract_id=str(data.get("contract","")).strip()
+                if data.get("identity_confirmed") is not True: _json(self,400,{"error":"Cần đối chiếu ảnh CCCD với bản gốc và xác nhận trước khi gửi lời mời."}); return
+                row=db.execute("SELECT c.email,c.tenant,d.document_hash,d.status FROM contracts c JOIN contract_documents d ON d.contract_id=c.id WHERE c.id=?",(contract_id,)).fetchone()
+                if not row or row["status"]!="Chờ khách ký": _json(self,409,{"error":"Chủ trọ cần ký hợp đồng trước khi mời khách."}); return
+                recipient=str(row["email"] or "").strip()
+                if not recipient or "@" not in recipient: _json(self,400,{"error":"Hợp đồng chưa có email hợp lệ của khách thuê."}); return
+                cfg={k:(db.execute("SELECT value FROM settings WHERE [key]=?",(k,)).fetchone() or [""])[0] for k in ("host","port","user","password","sender","tls")}
+                if not cfg["host"] or not cfg["sender"]: _json(self,400,{"error":"Chưa cấu hình SMTP. Mở Hóa đơn tháng → Cấu hình email và lưu máy chủ gửi thư trước."}); return
+                raw=secrets.token_urlsafe(36); token_hash=hashlib.sha256(raw.encode()).hexdigest(); stamp=datetime.now().isoformat(timespec="seconds"); expires=(datetime.now()+timedelta(days=7)).isoformat(timespec="seconds")
+                db.execute("UPDATE contract_signing_invites SET used_at=? WHERE contract_id=? AND used_at IS NULL",(stamp,contract_id))
+                db.execute("INSERT INTO contract_signing_invites(token_hash,contract_id,document_hash,email,expires_at,used_at,identity_confirmed_by,identity_confirmed_at,created_at) VALUES(?,?,?,?,?,NULL,?,?,?)",(token_hash,contract_id,row["document_hash"],recipient,expires,user["display_name"],stamp,stamp))
+                host=self.headers.get("Host","").split("@")[0]
+                if not host or any(x in host for x in ("\r","\n")): _json(self,400,{"error":"Không tạo được địa chỉ liên kết ký."}); return
+                if host.lower().split(":",1)[0] in ("localhost","127.0.0.1","::1") or host.lower().startswith("[::1]"):
+                    db.execute("UPDATE contract_signing_invites SET used_at=? WHERE token_hash=?",(stamp,token_hash))
+                    _json(self,400,{"error":"Địa chỉ này chỉ mở được trên máy chủ. Hãy mở trang quản trị bằng địa chỉ mạng của máy chủ mà khách thuê truy cập được rồi gửi email lại."}); return
+                scheme="https" if self.headers.get("X-Forwarded-Proto","").lower()=="https" else "http"
+                public_base=os.environ.get("PUBLIC_BASE_URL","").strip().rstrip("/")
+                if public_base and not public_base.startswith("https://"):
+                    db.execute("UPDATE contract_signing_invites SET used_at=? WHERE token_hash=?",(stamp,token_hash))
+                    _json(self,400,{"error":"PUBLIC_BASE_URL phải dùng HTTPS."}); return
+                base_url=public_base or (scheme+"://"+host)
+                link=f"{base_url}/tenant/?sign={raw}"
+                message=email.message.EmailMessage();message["Subject"]=f"Mời ký hợp đồng thuê phòng {contract_id}";message["From"]=cfg["sender"];message["To"]=recipient
+                message.set_content(f"Chào {row['tenant']},\n\nChủ trọ đã ký trước hợp đồng thuê phòng {contract_id}. Vui lòng mở liên kết bảo mật để đọc và ký trong 7 ngày:\n{link}\n\nEmail này chỉ chứa liên kết ký, không đính kèm ảnh CCCD. Nếu bạn không yêu cầu hợp đồng này, hãy liên hệ chủ trọ.\n")
+                try:
+                    with smtplib.SMTP(cfg["host"],int(cfg["port"] or 587),timeout=25) as mail:
+                        mail.ehlo()
+                        if cfg["tls"]!="0": mail.starttls(context=ssl.create_default_context()); mail.ehlo()
+                        if cfg["user"]: mail.login(cfg["user"],cfg["password"])
+                        mail.send_message(message)
+                except Exception as exc:
+                    db.execute("UPDATE contract_signing_invites SET used_at=? WHERE token_hash=?",(stamp,token_hash))
+                    _json(self,502,{"error":f"Không gửi được email mời ký: {str(exc)[:240]}"}); return
+                _json(self,payload={"ok":True,"email":recipient,"expires_at":expires}); return
             if user["role"] == "admin" and path == "/api/admin/contract-sign":
                 contract_id=str(data.get("contract","")).strip()
                 document=db.execute("SELECT * FROM contract_documents WHERE contract_id=?",(contract_id,)).fetchone()
@@ -1155,11 +1520,22 @@ class Handler(BaseHTTPRequestHandler):
                 db.execute("UPDATE contract_documents SET landlord_signature=?,landlord_signed_at=?,landlord_consent=?,status=?,updated_at=? WHERE contract_id=? AND status=?",
                            (signature,stamp,"Bên cho thuê xác nhận đã đọc và đồng ý nội dung hợp đồng điện tử.","Chờ khách ký",stamp,contract_id,"Chờ chủ trọ ký"))
                 db.execute("UPDATE contracts SET status=N'Chờ khách ký' WHERE id=?",(contract_id,))
+                _contract_audit(db,self,contract_id,user["id"],"landlord_contract_signed",{"status":"Chờ khách ký"})
                 tenant=db.execute("SELECT id FROM users WHERE contract_id=? AND active=1",(contract_id,)).fetchone()
                 if tenant:
                     _notify(db,tenant["id"],"Hợp đồng chờ chữ ký của bạn",f"Hợp đồng {contract_id} đã được chủ trọ ký. Đăng nhập cổng khách thuê để xem và ký.")
                 _json(self,payload={"ok":True,"status":"Chờ khách ký","signed_at":stamp}); return
             if user["role"] == "admin" and path == "/api/admin/contracts":
+                electronic=bool(data.get("electronic"))
+                if electronic:
+                    confirmed=data.get("identity_confirmed") in (True,"on","true","1")
+                    consented=data.get("id_data_consent") in (True,"on","true","1")
+                    if not confirmed or not consented:
+                        _json(self,400,{"error":"Khách thuê cần xác nhận thông tin CCCD và đồng ý xử lý dữ liệu trước khi tạo hợp đồng."}); return
+                    host=self.headers.get("Host","").lower().split(":",1)[0]
+                    secure=isinstance(self.connection,ssl.SSLSocket) or (os.environ.get("TRUSTED_HTTPS_PROXY")=="1" and self.headers.get("X-Forwarded-Proto","").lower()=="https")
+                    if not secure and host not in ("localhost","127.0.0.1","::1") and os.environ.get("ALLOW_INSECURE_ID_UPLOAD")!="1":
+                        _json(self,400,{"error":"Ảnh CCCD chỉ được tải qua HTTPS. Hãy cấu hình HTTPS cho máy chủ trước khi tiếp tục."}); return
                 try:
                     contract_id=str(data.get("id","")).strip(); tenant=str(data.get("tenant","")).strip(); phone=str(data.get("phone","")).strip()
                     phone=_normalize_vietnam_phone(phone)
@@ -1179,6 +1555,14 @@ class Handler(BaseHTTPRequestHandler):
                     try: raw=base64.b64decode(encoded,validate=True)
                     except (ValueError,base64.binascii.Error): _json(self,400,{"error":"Không đọc được ảnh CCCD."}); return
                     if mime not in ("image/jpeg","image/png","image/webp") or len(raw)>5*1024*1024: _json(self,400,{"error":"Ảnh CCCD phải là JPG, PNG hoặc WebP tối đa 5 MB."}); return
+                back_image=str(data.get("id_image_back","")); back_raw=None; back_mime=None
+                if back_image:
+                    if not back_image.startswith("data:image/") or ";base64," not in back_image: _json(self,400,{"error":"Ảnh mặt sau CCCD không hợp lệ."}); return
+                    back_mime,encoded=back_image[5:].split(";base64,",1)
+                    try: back_raw=base64.b64decode(encoded,validate=True)
+                    except (ValueError,base64.binascii.Error): _json(self,400,{"error":"Không đọc được ảnh mặt sau CCCD."}); return
+                    if back_mime not in ("image/jpeg","image/png","image/webp") or len(back_raw)>5*1024*1024: _json(self,400,{"error":"Ảnh mặt sau CCCD phải là JPG, PNG hoặc WebP tối đa 5 MB."}); return
+                if electronic and (not raw or not back_raw): _json(self,400,{"error":"Hợp đồng điện tử cần ảnh cả mặt trước và mặt sau CCCD."}); return
                 if not raw and not db.execute("SELECT id_image FROM contracts WHERE id=?",(contract_id,)).fetchone(): _json(self,400,{"error":"Cần tải ảnh CCCD lên trước khi lưu hợp đồng."}); return
                 # Electronic lease generation reads building and utility rates too.
                 room=db.execute("SELECT * FROM rooms WHERE id=?",(room_id,)).fetchone()
@@ -1205,7 +1589,6 @@ class Handler(BaseHTTPRequestHandler):
                     try:
                         if datetime.strptime(end_date,"%Y-%m-%d").date()<=start_date: raise ValueError()
                     except ValueError: _json(self,400,{"error":"Ngày kết thúc hợp đồng phải sau ngày bắt đầu."}); return
-                electronic=bool(data.get("electronic"))
                 status="Chờ ký chủ trọ" if electronic else ("Chờ bàn giao" if workflow else "Đang thuê")
                 document=None
                 if electronic:
@@ -1222,8 +1605,18 @@ class Handler(BaseHTTPRequestHandler):
                 document_json=json.dumps(document,ensure_ascii=False,sort_keys=True,separators=(",",":")) if document else ""
                 document_hash=hashlib.sha256(document_json.encode()).hexdigest() if document else ""
                 db.execute("INSERT INTO contracts(id,tenant,phone,email,room_id,start_date,end_date,rent,deposit,due_day,status,birth_date,id_image,id_image_mime,term_months,cycle_months,occupants,rent_basis) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",(contract_id,tenant,phone,str(data.get("email","")),room_id,start_date.isoformat(),end_date,rent,deposit,due,status,dob,raw,mime,term_months,cycle_months,occupants,rent_basis))
+                if electronic:
+                    stamp_identity=datetime.now().isoformat(timespec="seconds")
+                    method=str(data.get("identity_source","manual")).lower()
+                    if method not in ("qr","mrz","ocr","manual"): method="manual"
+                    db.execute("INSERT INTO contract_identity_records(contract_id,back_image,back_image_mime,consent_at,confirmed_at,extraction_method,delete_after) VALUES(?,?,?,?,?,?,?)",(contract_id,back_raw,back_mime,stamp_identity,stamp_identity,method,None))
+                    details=json.dumps({"front_saved":True,"back_saved":True,"consent":True,"extraction_method":method},ensure_ascii=False,separators=(",",":"))
+                    ip=str(self.client_address[0] if self.client_address else "")[:100]
+                    agent=str(self.headers.get("User-Agent",""))[:500]
+                    db.execute("INSERT INTO contract_identity_audit(contract_id,actor_user_id,action,details_json,ip,user_agent,created_at) VALUES(?,?,?,?,?,?,?)",(contract_id,user["id"],"cccd_reviewed_and_confirmed",details,ip,agent,stamp_identity))
                 if workflow and held_deposit:
                     db.execute("UPDATE workflow_deposits SET contract_id=?,status=N'Đã chuyển hợp đồng' WHERE id=?",(contract_id,held_deposit["id"]))
+                    db.execute("UPDATE leads SET status=N'Đã chốt' WHERE room_id=? AND phone=? AND name=? AND status=N'Đã đặt cọc'",(room_id,phone,tenant))
                 if electronic: db.execute("UPDATE rooms SET status=N'Chờ ký hợp đồng' WHERE id=?",(room_id,))
                 elif workflow: db.execute("UPDATE rooms SET status=N'Chờ bàn giao' WHERE id=?",(room_id,))
                 else: db.execute("UPDATE rooms SET status=N'Đang thuê' WHERE id=?",(room_id,))
